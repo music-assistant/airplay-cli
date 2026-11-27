@@ -292,6 +292,10 @@ stdin, the single persistent audio input for the whole process lifetime.
   the first `START`, when there is no head yet.
 - Session lifecycle: `ACTION=STANDBY` (silence the receiver, keep the connection
   warm), `ACTION=DISCONNECT` (end the session).
+- `STANDBY_TIMEOUT_MS=<ms>` — how long an `ACTION=STANDBY` park may last before
+  the session ends with `[STATUS] idle_timeout` (default 0 = the 120 s idle
+  timeout, capped at 24 h), answered `[STATUS] standby_timeout ms=<ms>`. For a
+  caller whose own pause timeout is longer than 120 s; only the park uses it.
 - Transport: `ACTION=PLAY|PAUSE|STOP`.
 - `VOLUME=<0-100>`.
 - `VOLUME_DB=<dB>` — sets that exact AirPlay volume (-144 mutes), to hand a

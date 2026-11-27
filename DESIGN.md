@@ -1388,6 +1388,12 @@ then abandoned. In that second case the line reaches nobody but a human reading
 the raw log: Music Assistant's reader treats `[STATUS] eof` as terminal and has
 stopped parsing long before the timeout fires.
 
+A park can be given a longer bound of its own with `STANDBY_TIMEOUT_MS=<ms>`:
+while the session is in `ACTION=STANDBY` it ends after that bound instead of
+120 s. Every other idle state (before the first `START`, after a `FLUSH`,
+after the input closed) keeps the 120 s net, and so does a park whose input
+closes, so a long bound never keeps a session alive after its caller is gone.
+
 The EOF arming is keyed on the input CLOSING, not on the drain finishing or
 the ring emptying. A closed stdin is the end of the whole feed — a warm
 seek/next is a `FLUSH`, which keeps the writer open — so no later audio can

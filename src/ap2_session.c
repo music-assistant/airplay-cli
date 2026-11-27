@@ -48,6 +48,8 @@ struct ap2_session_s {
     unsigned byte_rate;
     unsigned ready_bytes;
     int idle_timeout_ms;
+    int standby_timeout_ms;    /* >0: a standby park ends after this instead
+                                  of idle_timeout_ms (STANDBY_TIMEOUT_MS) */
     int input_fd;              /* owned dup of the caller's PCM descriptor */
 
     pthread_mutex_t lock;
@@ -547,6 +549,14 @@ int ap2_session_discard(struct ap2_session_s *s, int len, int timeout_ms)
     }
 }
 
+void ap2_session_set_standby_timeout(struct ap2_session_s *s, int timeout_ms)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->standby_timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
+    pthread_mutex_unlock(&s->lock);
+}
+
 void ap2_session_poll(struct ap2_session_s *s)
 {
     if (!s || s->idle_timeout_ms <= 0) return;
@@ -559,8 +569,16 @@ void ap2_session_poll(struct ap2_session_s *s)
     bool idle = s->state == AP2_SESSION_IDLE ||
                 s->state == AP2_SESSION_STANDBY ||
                 (s->state == AP2_SESSION_PLAYING && s->ring.eof);
+    /* A standby park the caller gave its own bound (a long pause) ends on
+     * that bound while the input is still open; every other idle state, and
+     * a park whose input closed (the caller is gone), keeps the orphan
+     * safety net. */
+    int limit_ms = s->state == AP2_SESSION_STANDBY && !s->ring.eof &&
+                           s->standby_timeout_ms > 0
+                       ? s->standby_timeout_ms
+                       : s->idle_timeout_ms;
     if (idle && ap2_io_monotonic_ms() - s->idle_since_ms >=
-                    (uint64_t)s->idle_timeout_ms) {
+                    (uint64_t)limit_ms) {
         s->state = AP2_SESSION_ENDED;
         emit(s, "[STATUS] idle_timeout");
         pthread_cond_broadcast(&s->can_read);

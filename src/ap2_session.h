@@ -185,6 +185,10 @@ ap2_commit_result_t ap2_session_start(struct ap2_session_s *s,
                                       uint64_t *at_unix_ms);
 bool ap2_session_flush(struct ap2_session_s *s);
 bool ap2_session_standby(struct ap2_session_s *s);
+/* Bound a standby park by timeout_ms instead of the idle timeout; 0 restores
+ * the idle timeout. Only the STANDBY state uses it: the pre-start, post-flush
+ * and post-EOF waits keep the orphan safety net. Set by STANDBY_TIMEOUT_MS=. */
+void ap2_session_set_standby_timeout(struct ap2_session_s *s, int timeout_ms);
 void ap2_session_end(struct ap2_session_s *s);
 
 /* Audio-loop entry points. While the input remains open, `read` retains partial

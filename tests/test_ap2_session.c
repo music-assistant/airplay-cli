@@ -459,6 +459,68 @@ static void test_standby_is_refused_on_an_ended_session(void)
     assert(close(write_fd) == 0);
 }
 
+/* STANDBY_TIMEOUT_MS: a park the caller bounded outlives the idle timeout and
+ * ends on its own bound with the same [STATUS] idle_timeout; 0 restores the
+ * idle timeout; the bound does not stretch the pre-start idle wait. */
+static void test_standby_timeout_bounds_the_park(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_session(&state, 20, &write_fd);
+
+    ap2_session_set_standby_timeout(session, 300);
+    assert(ap2_session_standby(session));
+    usleep(80000);                       /* well past the 20 ms idle bound */
+    ap2_session_poll(session);
+    assert(ap2_session_state(session) == AP2_SESSION_STANDBY);
+    assert(atomic_load(&state.idle_timeouts) == 0);
+    usleep(300000);
+    ap2_session_poll(session);
+    assert(ap2_session_state(session) == AP2_SESSION_ENDED);
+    assert(atomic_load(&state.idle_timeouts) == 1);
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+
+    /* Cleared again: the park ends on the idle timeout, as before. */
+    session = create_session(&state, 20, &write_fd);
+    ap2_session_set_standby_timeout(session, 300);
+    ap2_session_set_standby_timeout(session, 0);
+    assert(ap2_session_standby(session));
+    usleep(60000);
+    ap2_session_poll(session);
+    assert(ap2_session_state(session) == AP2_SESSION_ENDED);
+    assert(atomic_load(&state.idle_timeouts) == 1);
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+
+    /* Not parked: a session that never got a START still ends on the idle
+     * timeout, whatever the standby bound says. */
+    session = create_session(&state, 20, &write_fd);
+    ap2_session_set_standby_timeout(session, 300);
+    usleep(60000);
+    ap2_session_poll(session);
+    assert(ap2_session_state(session) == AP2_SESSION_ENDED);
+    assert(atomic_load(&state.idle_timeouts) == 1);
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+
+    /* Parked, then the input closes (the caller went away): the idle timeout
+     * applies again, so a long bound never keeps an orphan alive. */
+    session = create_session(&state, 20, &write_fd);
+    ap2_session_set_standby_timeout(session, 5000);
+    assert(ap2_session_standby(session));
+    assert(close(write_fd) == 0);
+    usleep(150000);                      /* reader sees EOF, then 20 ms idle */
+    ap2_session_poll(session);
+    assert(ap2_session_state(session) == AP2_SESSION_ENDED);
+    assert(atomic_load(&state.idle_timeouts) == 1);
+    ap2_session_destroy(session);
+    status_state = NULL;
+}
+
 static void test_idle_timeout_ends_session(void)
 {
     test_state_t state;
@@ -614,6 +676,7 @@ int main(void)
     test_standby_then_resume();
     test_standby_is_refused_on_an_ended_session();
     test_idle_timeout_ends_session();
+    test_standby_timeout_bounds_the_park();
     test_idle_timeout_ends_an_abandoned_post_eof_session();
     test_start_after_eof_reopens_the_idle_window();
     test_destroy_is_prompt_with_open_writer();
