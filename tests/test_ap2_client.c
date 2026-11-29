@@ -78,6 +78,7 @@ bool ap2cl_test_env_enabled(const char *name, bool unset_default);
 bool ap2cl_test_mrp_type130_enabled(void);
 int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out);
 bool ap2cl_test_control_relay_enabled(const char *txt, const char *am);
+int ap2cl_test_mrp_playback_state(struct ap2cl_s *p);
 bool ap2cl_test_mrp_session_eligible(bool encrypted, bool stored_credentials,
                                      bool apple_model);
 void ap2cl_test_inject_clock_exchange(struct ap2cl_s *p, uint32_t count,
@@ -2090,6 +2091,39 @@ static void *run_command_peer(void *arg)
 static bool request_has(const command_peer_request_t *req, const char *needle)
 {
     return bytes_contain_string(req->body, (size_t)req->body_len, needle);
+}
+
+/* A splice park (standby) is a pause to the listener: it must publish as
+ * paused, so the receiver gets a rate-0 timeline and its progress bar stops,
+ * instead of stopped, which leaves the receiver counting through the park. */
+static void test_splice_standby_publishes_paused(void)
+{
+    ap2_device_info_t device = {
+        .name = "standby state test",
+        .address = "127.0.0.1",
+        .port = 7000,
+        .txt_records = "model=AppleTV11,1 features=0x4A7FDFD5,0x3C177FDE",
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_set_splice(client, true);
+    assert(ap2cl_start(client, 0, NULL) == AP2_COMMIT_OK);
+    ap2cl_test_set_first_packet(client, false);
+    assert(ap2cl_test_mrp_playback_state(client) == AP2_MRP_PLAYBACK_PLAYING);
+
+    ap2cl_standby(client);
+    assert(ap2cl_test_mrp_playback_state(client) == AP2_MRP_PLAYBACK_PAUSED);
+
+    assert(ap2cl_resume(client, 0, NULL) == AP2_COMMIT_OK);
+    assert(ap2cl_test_mrp_playback_state(client) == AP2_MRP_PLAYBACK_PLAYING);
+    assert(ap2cl_destroy(client));
 }
 
 /* MediaRemote publication over a scripted RTSP peer: a track change reaches
@@ -4500,6 +4534,7 @@ int main(int argc, char **argv)
     test_splice_pause_keeps_line_hot();
     test_stock_pause_resume_reanchors();
     test_mrp_bundle_and_pause_publish();
+    test_splice_standby_publishes_paused();
     test_mrp_identical_metadata_skip();
     test_mrp_artwork_push_status();
     test_metadata_before_start_on_stream_timeline();

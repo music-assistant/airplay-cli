@@ -332,7 +332,7 @@ struct ap2cl_s {
                                      needs its own truth */
     bool content_stopped;         /* splice standby: the content is stopped
                                      (parked) on the same armed-line shape as
-                                     content_paused, published as stopped */
+                                     content_paused, published as paused */
     uint64_t reanchor_shifted_frames; /* cumulative shift since the last start/
                                         * resume, for [STATUS] REANCHOR */
     /* Clock verification of a start committed before the receiver's first
@@ -4134,8 +4134,8 @@ void ap2cl_standby(struct ap2cl_s *p)
     if (p->splice_timeline) {
         /* Splice park: the client stays AP2_STREAMING and the audio loop
          * keeps the line fed with encoded silence — draining the shallow
-         * queue here is the underrun noise trigger. content_stopped keeps
-         * the published now-playing state truthful meanwhile; the frozen
+         * queue here is the underrun noise trigger. content_stopped publishes
+         * the park as paused, freezing the receiver's progress; the frozen
          * anchor line survives the park for a hot-splice resume. */
         LOG_INFO("[AP2] splice standby: content stopped, keeping the line fed");
         p->content_stopped = true;
@@ -5375,8 +5375,10 @@ static bool ap2_native_send_metadata(struct ap2cl_s *p, const char *title,
 static ap2_mrp_playback_state_t ap2_mrp_current_playback_state(
     struct ap2cl_s *p)
 {
-    if (p->content_stopped) return AP2_MRP_PLAYBACK_STOPPED;
-    if (p->state == AP2_PAUSED || p->content_paused)
+    /* A parked session is paused to the listener: published as stopped, the
+     * receiver gets no rate-0 timeline and keeps counting its progress bar
+     * through the park, then jumps back once the resume sends a position. */
+    if (p->state == AP2_PAUSED || p->content_paused || p->content_stopped)
         return AP2_MRP_PLAYBACK_PAUSED;
     return p->state == AP2_STREAMING ? AP2_MRP_PLAYBACK_PLAYING
                                      : AP2_MRP_PLAYBACK_STOPPED;
@@ -6354,6 +6356,11 @@ int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out)
 bool ap2cl_test_control_relay_enabled(const char *txt, const char *am)
 {
     return ap2_control_relay_enabled(txt, am);
+}
+
+int ap2cl_test_mrp_playback_state(struct ap2cl_s *p)
+{
+    return (int)ap2_mrp_current_playback_state(p);
 }
 
 bool ap2cl_test_mrp_session_eligible(bool encrypted, bool stored_credentials,
