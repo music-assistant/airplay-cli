@@ -1469,7 +1469,7 @@ static int read_pair_request(int fd, char *buf, int size)
         buf[total] = '\0';
         char *end = strstr(buf, "\r\n\r\n");
         if (end) {
-            char *clh = strcasestr(buf, "Content-Length:");
+            char *clh = strstr(buf, "Content-Length:");
             int body = clh ? atoi(clh + 15) : 0;
             if (total >= (int)(end - buf) + 4 + body) return total;
         }
@@ -1494,7 +1494,7 @@ static void *run_pair_peer(void *arg)
         assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
         char req[4096];
         while (read_pair_request(fd, req, sizeof(req)) > 0) {
-            char *cseq_hdr = strcasestr(req, "CSeq:");
+            char *cseq_hdr = strstr(req, "CSeq:");
             int cseq = cseq_hdr ? atoi(cseq_hdr + 5) : 0;
             uint8_t body[64];
             int body_len = 0;
