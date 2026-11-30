@@ -1448,6 +1448,150 @@ static void test_pair_verify_headers_only_reply(void)
     puts("ap2_hap pair-verify headers-only reply tests passed");
 }
 
+/* One transient pair-setup leg as the fake receiver plays it: m2_tag 0 sends a
+ * valid SRP challenge, then M4 carries m4_tag. */
+typedef struct {
+    uint8_t m2_tag;
+    uint8_t m4_tag;
+} pair_leg_t;
+
+typedef struct {
+    int listener;
+    int leg_count;
+    pair_leg_t legs[2];
+} pair_peer_t;
+
+/* Read one request (headers plus Content-Length body); 0 once the peer closed. */
+static int read_pair_request(int fd, char *buf, int size)
+{
+    int total = 0;
+    while (total < size - 1) {
+        buf[total] = '\0';
+        char *end = strstr(buf, "\r\n\r\n");
+        if (end) {
+            char *clh = strcasestr(buf, "Content-Length:");
+            int body = clh ? atoi(clh + 15) : 0;
+            if (total >= (int)(end - buf) + 4 + body) return total;
+        }
+        ssize_t n = read(fd, buf + total, (size_t)(size - 1 - total));
+        if (n <= 0) return 0;
+        total += (int)n;
+    }
+    return 0;
+}
+
+/* A receiver that answers /info and turns each connection into one pairing
+ * leg, so ap2cl_connect() runs its real pairing ladder against it. */
+static void *run_pair_peer(void *arg)
+{
+    pair_peer_t *peer = arg;
+    for (int leg = 0; leg < peer->leg_count; leg++) {
+        struct pollfd pfd = {.fd = peer->listener, .events = POLLIN};
+        if (poll(&pfd, 1, 5000) != 1) break;
+        int fd = accept(peer->listener, NULL, NULL);
+        assert(fd >= 0);
+        struct timeval tv = {.tv_sec = 5};
+        assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+        char req[4096];
+        while (read_pair_request(fd, req, sizeof(req)) > 0) {
+            char *cseq_hdr = strcasestr(req, "CSeq:");
+            int cseq = cseq_hdr ? atoi(cseq_hdr + 5) : 0;
+            uint8_t body[64];
+            int body_len = 0;
+            if (strncmp(req, "POST /pair-setup ", 17) == 0) {
+                const pair_leg_t *l = &peer->legs[leg];
+                bool m4 = strstr(req, "CSeq: 2\r\n") != NULL;
+                uint8_t tag = m4 ? l->m4_tag : l->m2_tag;
+                body[body_len++] = 0x06; /* state */
+                body[body_len++] = 1;
+                body[body_len++] = m4 ? 4 : 2;
+                if (tag) {
+                    body[body_len++] = 0x07; /* error */
+                    body[body_len++] = 1;
+                    body[body_len++] = tag;
+                } else {
+                    body[body_len++] = 0x02; /* salt */
+                    body[body_len++] = 16;
+                    memset(body + body_len, 0x5a, 16);
+                    body_len += 16;
+                    body[body_len++] = 0x03; /* SRP public key B = 2 */
+                    body[body_len++] = 1;
+                    body[body_len++] = 2;
+                }
+            }
+            char head[128];
+            int head_len = snprintf(head, sizeof(head),
+                                    "RTSP/1.0 200 OK\r\nCSeq: %d\r\n"
+                                    "Content-Length: %d\r\n\r\n", cseq, body_len);
+            assert(write(fd, head, (size_t)head_len) == head_len);
+            if (body_len)
+                assert(write(fd, body, (size_t)body_len) == body_len);
+        }
+        close(fd);
+    }
+    return NULL;
+}
+
+/* A receiver in backoff or busy judged no secret, so it must not surface as
+ * auth_required/auth_failed. */
+static void test_pairing_refusal_is_not_auth(void)
+{
+    static const struct {
+        const char *password;
+        int leg_count;
+        pair_leg_t legs[2];
+        ap2_connect_error_t kind;
+    } cases[] = {
+        { NULL, 1, { { 3, 0 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
+        { NULL, 1, { { 0, 7 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
+        { NULL, 1, { { 2, 0 } }, AP2_CONNECT_ERROR_AUTH_REQUIRED },
+        { NULL, 1, { { 0, 2 } }, AP2_CONNECT_ERROR_AUTH_REQUIRED },
+        /* The fixed-PIN fallback was refused, so the password stays unjudged. */
+        { "pw", 2, { { 2, 0 }, { 3, 0 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
+        /* A refused password leg ends the attempt without a fallback leg. */
+        { "pw", 1, { { 3, 0 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
+        { "pw", 2, { { 0, 2 }, { 2, 0 } }, AP2_CONNECT_ERROR_AUTH_FAILED },
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        uint16_t port = 0;
+        pair_peer_t peer = {
+            .listener = listen_loopback(&port),
+            .leg_count = cases[c].leg_count,
+        };
+        memcpy(peer.legs, cases[c].legs, sizeof(peer.legs));
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, run_pair_peer, &peer) == 0);
+
+        ap2_device_info_t device = {
+            .name = "pairing refusal test",
+            .address = "127.0.0.1",
+            .port = port,
+        };
+        struct ap2cl_s *client = ap2cl_create(
+            &device, &format, NULL, cases[c].password, NULL, NULL, 2000, 100);
+        assert(client);
+        ap2cl_force_native(client);
+        assert(!ap2cl_connect(client));
+        int http = -1;
+        const char *detail = NULL;
+        assert(ap2cl_connect_error(client, &http, &detail) == cases[c].kind);
+        assert(http == 0);
+        if (cases[c].kind == AP2_CONNECT_ERROR_PAIRING_REFUSED)
+            assert(strstr(detail, "refused the pairing attempt"));
+        assert(ap2cl_destroy(client));
+        assert(pthread_join(thread, NULL) == 0);
+        struct pollfd extra = {.fd = peer.listener, .events = POLLIN};
+        assert(poll(&extra, 1, 0) == 0);
+        assert(close(peer.listener) == 0);
+    }
+    puts("ap2_client pairing refusal classification tests passed");
+}
+
 /* Never declare the HomePod relay when its MediaRemote service is disabled,
  * and keep the default SETUP of untested receiver classes unchanged. */
 static void test_control_relay_eligibility(void)
@@ -4486,6 +4630,7 @@ int main(int argc, char **argv)
     test_route_explicit_airplay2();
     test_auth_error_kind();
     test_pair_verify_headers_only_reply();
+    test_pairing_refusal_is_not_auth();
     test_pair_pin_start_names_the_client();
     test_info_format_tables();
     test_feedback_stream_counts();

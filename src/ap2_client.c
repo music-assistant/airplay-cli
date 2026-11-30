@@ -539,6 +539,18 @@ static void ap2_set_connect_error(struct ap2cl_s *p, ap2_connect_error_t kind,
     va_end(args);
 }
 
+/* Report a pairing leg the receiver refused (backoff, busy) and return true;
+ * false for any other failure. */
+static bool ap2_report_refused_leg(struct ap2cl_s *p, const ap2_hap_error_t *err)
+{
+    if (err->result != AP2_HAP_ERR_REFUSED) return false;
+    ap2_set_connect_error(p, AP2_CONNECT_ERROR_PAIRING_REFUSED, err->http_status,
+                          "device refused the pairing attempt: TLV error %d%s",
+                          err->tlv_error,
+                          ap2_hap_tlv_error_desc((uint8_t)err->tlv_error));
+    return true;
+}
+
 /* Keep the raw bytes of a non-200 response for the diagnostics dump; a 200
  * clears them so a later failure can never dump a stale exchange. */
 static void ap2_capture_response(struct ap2cl_s *p, const uint8_t *msg,
@@ -2021,6 +2033,7 @@ static bool ap2_native_pair(struct ap2cl_s *p)
             return false;
         }
         if (ap2_native_transient(p, NULL, &err)) return true;
+        if (ap2_report_refused_leg(p, &err)) return false;
         ap2_set_connect_error(p,
                               (err.result == AP2_HAP_ERR_AUTH ||
                                ap2_status_is_auth(err.http_status))
@@ -2044,6 +2057,8 @@ static bool ap2_native_pair(struct ap2cl_s *p)
                               "pair-setup with the device password failed on the wire");
         return false;
     }
+    /* Another leg right away would only prolong the refusal. */
+    if (ap2_report_refused_leg(p, &err)) return false;
 
     if (p->auth_credentials) {
         LOG_INFO("[AP2] Pairing leg 2/2: stored credentials (pair-verify)");
@@ -2082,6 +2097,7 @@ static bool ap2_native_pair(struct ap2cl_s *p)
                  "configured password was not used");
         return true;
     }
+    if (ap2_report_refused_leg(p, &pin_err)) return false;
     ap2_set_connect_error(p, AP2_CONNECT_ERROR_AUTH_FAILED,
                           password_status ? password_status : pin_err.http_status,
                           "device rejected the supplied password");

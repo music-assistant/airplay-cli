@@ -217,9 +217,7 @@ static uint8_t *tlv_concat(const uint8_t *data, int data_len,
     return result;
 }
 
-/* Human-readable annotation for a HAP TLV error code (HomeKit kTLVError).
- * Callers keep the raw tag in their log line; this only adds the meaning. */
-static const char *tlv_error_desc(uint8_t code)
+const char *ap2_hap_tlv_error_desc(uint8_t code)
 {
     switch (code) {
     case 0x01: return " (unknown error)";
@@ -232,6 +230,12 @@ static const char *tlv_error_desc(uint8_t code)
     case 0x07: return " (busy - another pairing attempt is in progress)";
     default:   return "";
     }
+}
+
+/* Backoff and busy only mean "not now": the receiver judged no secret. */
+static ap2_hap_result_t tlv_error_result(uint8_t code)
+{
+    return code == 0x03 || code == 0x07 ? AP2_HAP_ERR_REFUSED : AP2_HAP_ERR_AUTH;
 }
 
 /* ---- Crypto helpers ---- */
@@ -1004,7 +1008,7 @@ bool ap2_hap_pair_verify(struct ap2_hap_ctx *ctx, int sock_fd,
         const uint8_t *err = tlv_find(body, body_len, TLV_ERROR, &err_len);
         if (err && err_len > 0 && *err != 0) {
             LOG_WARN("[HAP] M4 error tag: %d%s (may be non-fatal)", *err,
-                     tlv_error_desc(*err));
+                     ap2_hap_tlv_error_desc(*err));
         }
         if (state_val && *state_val != 0x04) {
             LOG_ERROR("[HAP] Pair-verify M4 unexpected state: %d", *state_val);
@@ -1094,8 +1098,8 @@ bool ap2_hap_pair_setup_transient(struct ap2_hap_ctx *ctx, int sock_fd,
     const uint8_t *err = tlv_find(body, body_len, TLV_ERROR, &err_len);
     if (err && err_len > 0) {
         LOG_ERROR("[HAP] Pair-setup M2 error tag: %d%s", *err,
-                  tlv_error_desc(*err));
-        hap_set_error(err_out, AP2_HAP_ERR_AUTH, 0, *err);
+                  ap2_hap_tlv_error_desc(*err));
+        hap_set_error(err_out, tlv_error_result(*err), 0, *err);
         return false;
     }
     const uint8_t *salt = tlv_find(body, body_len, TLV_SALT, &salt_len);
@@ -1157,8 +1161,8 @@ bool ap2_hap_pair_setup_transient(struct ap2_hap_ctx *ctx, int sock_fd,
     err = tlv_find(body, body_len, TLV_ERROR, &err_len);
     if (err && err_len > 0) {
         LOG_ERROR("[HAP] Pair-setup M4 error tag: %d%s", *err,
-                  tlv_error_desc(*err));
-        hap_set_error(err_out, AP2_HAP_ERR_AUTH, 0, *err);
+                  ap2_hap_tlv_error_desc(*err));
+        hap_set_error(err_out, tlv_error_result(*err), 0, *err);
         goto fail;
     }
     int srv_proof_len;
@@ -1265,7 +1269,7 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
     const uint8_t *err = tlv_find(body, body_len, TLV_ERROR, &err_len);
     if (err && err_len > 0) {
         LOG_ERROR("[HAP] Pair-setup M2 error tag: %d%s", *err,
-                  tlv_error_desc(*err));
+                  ap2_hap_tlv_error_desc(*err));
         return false;
     }
     const uint8_t *salt = tlv_find(body, body_len, TLV_SALT, &salt_len);
@@ -1322,7 +1326,7 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
     err = tlv_find(body, body_len, TLV_ERROR, &err_len);
     if (err && err_len > 0) {
         LOG_ERROR("[HAP] Pair-setup M4 error tag: %d%s", *err,
-                  tlv_error_desc(*err));
+                  ap2_hap_tlv_error_desc(*err));
         goto fail;
     }
     {
@@ -1421,7 +1425,7 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
         err = tlv_find(body, body_len, TLV_ERROR, &err_len);
         if (err && err_len > 0) {
             LOG_ERROR("[HAP] Pair-setup M6 error tag: %d%s", *err,
-                      tlv_error_desc(*err));
+                      ap2_hap_tlv_error_desc(*err));
             goto fail;
         }
         int enc_len = 0;

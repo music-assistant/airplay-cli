@@ -181,6 +181,8 @@ credentials ⇒ pair-verify, otherwise transient pairing with the fixed PIN. Wit
 Each leg needs its own connection: a receiver that rejected a pairing attempt
 keeps its state machine wedged on that socket. A leg that dies on the wire
 (rather than being rejected) ends the attempt — there is nothing to retry.
+A leg refused with TLV error 3 (backoff) or 7 (busy) judged no secret: the
+attempt ends right there as `pairing_refused`, not `auth_failed`.
 
 **Diagnostics.** Every non-200 on the native path (`/info`, pair-setup,
 pair-verify, session SETUP, stream SETUP) is logged at error level as the
@@ -200,6 +202,7 @@ on stderr that Music Assistant parses:
 |---|---|
 | `auth_required` | a password is needed and none was supplied: reported before connecting when the TXT says so (and no credentials are stored), and on a `401`/`403` from a device we presented no password to |
 | `auth_failed` | the password we did present was rejected, on any exchange |
+| `pairing_refused` | the receiver turned HAP pairing away for now (TLV error 3 backoff or 7 busy), so no secret was judged |
 | `connect_failed` | every other connect-path failure, including the local session-engine and command-pipe setup that runs before `[STATUS] connected` |
 | `start_failed` | `ACTION=START` scheduled no instant, so no `[STATUS] started` follows and no content may be mapped onto one |
 | `flush_failed` | `ACTION=FLUSH` was rejected, so no `[STATUS] flushed` follows |

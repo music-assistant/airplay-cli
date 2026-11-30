@@ -43,6 +43,7 @@ typedef enum {
     AP2_HAP_OK = 0,
     AP2_HAP_ERR_TRANSPORT,  /* request not sent, or no complete response read */
     AP2_HAP_ERR_AUTH,       /* non-200 on a pairing POST, or a TLV error tag */
+    AP2_HAP_ERR_REFUSED,    /* TLV error 3 or 7: backoff or busy, try later */
     AP2_HAP_ERR_PROTOCOL,   /* malformed or unexpected message content */
 } ap2_hap_result_t;
 
@@ -53,6 +54,10 @@ typedef struct {
                         * reply was 200 and the rejection is TLV-level */
     int tlv_error;     /* TLV error tag from M2/M4 (0 = none) */
 } ap2_hap_error_t;
+
+/* Human-readable annotation for a HAP TLV error code (HomeKit kTLVError).
+ * Callers keep the raw tag in their log line; this only adds the meaning. */
+const char *ap2_hap_tlv_error_desc(uint8_t code);
 
 /*
  * Create HAP context from hex credentials string (192 chars).

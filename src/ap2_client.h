@@ -196,6 +196,8 @@ typedef enum {
     AP2_CONNECT_ERROR_GENERIC,        /* anything not auth-related */
     AP2_CONNECT_ERROR_AUTH_REQUIRED,  /* the device wants a password we lack */
     AP2_CONNECT_ERROR_AUTH_FAILED,    /* the device rejected what we presented */
+    AP2_CONNECT_ERROR_PAIRING_REFUSED, /* the device declined to pair (backoff,
+                                        * busy) without judging any secret */
 } ap2_connect_error_t;
 
 /*
