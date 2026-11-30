@@ -1326,7 +1326,8 @@ verbosity, never its stream.
 | `[STATUS] announce_started at_unix_ms= duration_ms=` | stderr | once per armed clip: its first sample was committed, at the reported audible instant (§6a) |
 | `[STATUS] announce_done` (optional `cancelled=1`) | stderr | the clip and its tail ramp finished — or were cancelled (§6a) |
 | `[STATUS] eof` | stderr | the stdin input ended |
-| `[STATUS] idle_timeout` | stderr | the orphan timer fired; the process then exits 0 |
+| `[STATUS] standby_timeout ms=` | stderr | one per accepted `STANDBY_TIMEOUT_MS`, carrying the bound in effect |
+| `[STATUS] idle_timeout` | stderr | the orphan timer or a park's own bound fired; the process then exits 0 |
 | `[STATUS] receiver_closed` | stderr | the receiver closed the session's RTSP connection (§10); the process then exits 0 |
 | `[STATUS] error code=` | stderr | immediately before the `[ERROR]` line (§3a) |
 

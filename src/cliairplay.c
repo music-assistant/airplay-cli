@@ -183,7 +183,6 @@ static void status_connected(void)
 #define SESSION_IDLE_TIMEOUT_MS   120000  /* orphan safety net */
 #define STANDBY_TIMEOUT_MAX_MS    86400000LL  /* STANDBY_TIMEOUT_MS cap: 24 h */
 static struct ap2_session_s *g_session = NULL;
-static int g_standby_timeout_ms = 0;  /* STANDBY_TIMEOUT_MS; 0 = idle timeout */
 static pthread_mutex_t g_audio_send_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_first_start_done = false;
 /* A SENDMETA delivered real track metadata (latched only on a send that
@@ -861,8 +860,7 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
                      value);
         } else {
             if (ms > STANDBY_TIMEOUT_MAX_MS) ms = STANDBY_TIMEOUT_MAX_MS;
-            g_standby_timeout_ms = (int)ms;  /* also applied at session create */
-            if (g_session) ap2_session_set_standby_timeout(g_session, (int)ms);
+            ap2_session_set_standby_timeout(g_session, (int)ms);
             status_print("[STATUS] standby_timeout ms=%lld", ms);
         }
     } else if (strcmp(key, "START_UNIX_MS") == 0) {
@@ -1288,8 +1286,6 @@ static bool start_stream_session(cli_config_t *cfg, int input_bpf,
         &ops, (unsigned)cfg->sample_rate * (unsigned)input_bpf,
         (unsigned)frames_per_chunk * (unsigned)input_bpf,
         SESSION_IDLE_TIMEOUT_MS, STDIN_FILENO);
-    if (g_session && g_standby_timeout_ms > 0)
-        ap2_session_set_standby_timeout(g_session, g_standby_timeout_ms);
     if (!g_session) {
         status_error_ex(ERROR_CODE_CONNECT_FAILED, 0,
                         "cannot create the session engine",

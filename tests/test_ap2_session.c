@@ -179,6 +179,18 @@ static bool wait_for_input_eof(struct ap2_session_s *session)
     return false;
 }
 
+/* Poll the session until it ended; false when it outlives timeout_ms. */
+static bool poll_until_ended(struct ap2_session_s *session, int timeout_ms)
+{
+    uint64_t deadline = ap2_io_monotonic_ms() + (uint64_t)timeout_ms;
+    while (ap2_io_monotonic_ms() < deadline) {
+        ap2_session_poll(session);
+        if (ap2_session_state(session) == AP2_SESSION_ENDED) return true;
+        usleep(5000);
+    }
+    return false;
+}
+
 static void test_start_streams_the_input(void)
 {
     static const uint8_t audio[] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
@@ -468,15 +480,13 @@ static void test_standby_timeout_bounds_the_park(void)
     int write_fd;
     struct ap2_session_s *session = create_session(&state, 20, &write_fd);
 
-    ap2_session_set_standby_timeout(session, 300);
+    ap2_session_set_standby_timeout(session, 1000);
     assert(ap2_session_standby(session));
     usleep(80000);                       /* well past the 20 ms idle bound */
     ap2_session_poll(session);
     assert(ap2_session_state(session) == AP2_SESSION_STANDBY);
     assert(atomic_load(&state.idle_timeouts) == 0);
-    usleep(300000);
-    ap2_session_poll(session);
-    assert(ap2_session_state(session) == AP2_SESSION_ENDED);
+    assert(poll_until_ended(session, 3000));
     assert(atomic_load(&state.idle_timeouts) == 1);
     ap2_session_destroy(session);
     status_state = NULL;
@@ -513,9 +523,8 @@ static void test_standby_timeout_bounds_the_park(void)
     ap2_session_set_standby_timeout(session, 5000);
     assert(ap2_session_standby(session));
     assert(close(write_fd) == 0);
-    usleep(150000);                      /* reader sees EOF, then 20 ms idle */
-    ap2_session_poll(session);
-    assert(ap2_session_state(session) == AP2_SESSION_ENDED);
+    /* The reader sees EOF, then 20 ms idle: far sooner than the bound. */
+    assert(poll_until_ended(session, 2000));
     assert(atomic_load(&state.idle_timeouts) == 1);
     ap2_session_destroy(session);
     status_state = NULL;
