@@ -182,7 +182,9 @@ Each leg needs its own connection: a receiver that rejected a pairing attempt
 keeps its state machine wedged on that socket. A leg that dies on the wire
 (rather than being rejected) ends the attempt — there is nothing to retry.
 A leg refused with TLV error 3 (backoff) or 7 (busy) judged no secret: the
-attempt ends right there as `pairing_refused`, not `auth_failed`.
+attempt ends right there as `pairing_refused`, not `auth_failed`. The fixed-PIN
+fallback is the exception: the password leg before it was already rejected, so
+a refusal there still ends as `auth_failed`.
 
 **Diagnostics.** Every non-200 on the native path (`/info`, pair-setup,
 pair-verify, session SETUP, stream SETUP) is logged at error level as the

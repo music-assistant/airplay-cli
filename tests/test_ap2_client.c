@@ -1546,8 +1546,8 @@ static void test_pairing_refusal_is_not_auth(void)
         { NULL, 1, { { 0, 7 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
         { NULL, 1, { { 2, 0 } }, AP2_CONNECT_ERROR_AUTH_REQUIRED },
         { NULL, 1, { { 0, 2 } }, AP2_CONNECT_ERROR_AUTH_REQUIRED },
-        /* The fixed-PIN fallback was refused, so the password stays unjudged. */
-        { "pw", 2, { { 2, 0 }, { 3, 0 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
+        /* The password leg was rejected, so a refused fallback still reports it. */
+        { "pw", 2, { { 0, 2 }, { 3, 0 } }, AP2_CONNECT_ERROR_AUTH_FAILED },
         /* A refused password leg ends the attempt without a fallback leg. */
         { "pw", 1, { { 3, 0 } }, AP2_CONNECT_ERROR_PAIRING_REFUSED },
         { "pw", 2, { { 0, 2 }, { 2, 0 } }, AP2_CONNECT_ERROR_AUTH_FAILED },

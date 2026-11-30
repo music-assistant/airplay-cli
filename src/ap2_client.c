@@ -2097,7 +2097,8 @@ static bool ap2_native_pair(struct ap2cl_s *p)
                  "configured password was not used");
         return true;
     }
-    if (ap2_report_refused_leg(p, &pin_err)) return false;
+    /* A refused fallback (backoff, busy) is not reported as such: the
+     * password leg was already rejected, and that is the status to report. */
     ap2_set_connect_error(p, AP2_CONNECT_ERROR_AUTH_FAILED,
                           password_status ? password_status : pin_err.http_status,
                           "device rejected the supplied password");
