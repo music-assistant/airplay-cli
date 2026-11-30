@@ -181,6 +181,7 @@ static void status_connected(void)
 /* Persistent-session engine: one stdin-backed PCM stream, flushed and refilled
  * in place across seeks; playback (and each warm re-anchor) begins on START. */
 #define SESSION_IDLE_TIMEOUT_MS   120000  /* orphan safety net */
+#define STANDBY_TIMEOUT_MAX_MS    86400000LL  /* STANDBY_TIMEOUT_MS cap: 24 h */
 static struct ap2_session_s *g_session = NULL;
 static pthread_mutex_t g_audio_send_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_first_start_done = false;
@@ -846,6 +847,21 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
             } else if (cfg->protocol == PROTO_AIRPLAY2 && g_ap2cl) {
                 ap2cl_set_volume_db(g_ap2cl, vol_db);
             }
+        }
+    } else if (strcmp(key, "STANDBY_TIMEOUT_MS") == 0) {
+        /* How long an ACTION=STANDBY park may last before the session ends
+         * with [STATUS] idle_timeout. 0 = the orphan idle timeout, as before.
+         * The caller keeps its own, shorter pause timeout; this only stops
+         * the safety net from ending a park the caller still wants. */
+        char *end = NULL;
+        long long ms = strtoll(value, &end, 10);
+        if (end == value || *end != '\0' || ms < 0) {
+            LOG_WARN("Ignoring STANDBY_TIMEOUT_MS=%s: not a whole number of ms >= 0",
+                     value);
+        } else {
+            if (ms > STANDBY_TIMEOUT_MAX_MS) ms = STANDBY_TIMEOUT_MAX_MS;
+            ap2_session_set_standby_timeout(g_session, (int)ms);
+            status_print("[STATUS] standby_timeout ms=%lld", ms);
         }
     } else if (strcmp(key, "START_UNIX_MS") == 0) {
         g_pend_start_unix_ms = strtoull(value, NULL, 10);

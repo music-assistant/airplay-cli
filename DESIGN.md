@@ -1326,7 +1326,8 @@ verbosity, never its stream.
 | `[STATUS] announce_started at_unix_ms= duration_ms=` | stderr | once per armed clip: its first sample was committed, at the reported audible instant (§6a) |
 | `[STATUS] announce_done` (optional `cancelled=1`) | stderr | the clip and its tail ramp finished — or were cancelled (§6a) |
 | `[STATUS] eof` | stderr | the stdin input ended |
-| `[STATUS] idle_timeout` | stderr | the orphan timer fired; the process then exits 0 |
+| `[STATUS] standby_timeout ms=` | stderr | one per accepted `STANDBY_TIMEOUT_MS`, carrying the bound in effect |
+| `[STATUS] idle_timeout` | stderr | the orphan timer or a park's own bound fired; the process then exits 0 |
 | `[STATUS] receiver_closed` | stderr | the receiver closed the session's RTSP connection (§10); the process then exits 0 |
 | `[STATUS] error code=` | stderr | immediately before the `[ERROR]` line (§3a) |
 
@@ -1387,6 +1388,12 @@ receives a `START` ends exactly this way, and so does one played to EOF and
 then abandoned. In that second case the line reaches nobody but a human reading
 the raw log: Music Assistant's reader treats `[STATUS] eof` as terminal and has
 stopped parsing long before the timeout fires.
+
+A park can be given a longer bound of its own with `STANDBY_TIMEOUT_MS=<ms>`:
+while the session is in `ACTION=STANDBY` it ends after that bound instead of
+120 s. Every other idle state (before the first `START`, after a `FLUSH`,
+after the input closed) keeps the 120 s net, and so does a park whose input
+closes, so a long bound never keeps a session alive after its caller is gone.
 
 The EOF arming is keyed on the input CLOSING, not on the drain finishing or
 the ring emptying. A closed stdin is the end of the whole feed — a warm
