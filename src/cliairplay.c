@@ -423,6 +423,7 @@ static void clock_verify_tick(void)
 /* Machine-readable failure codes Music Assistant matches on. */
 #define ERROR_CODE_AUTH_REQUIRED  "auth_required"
 #define ERROR_CODE_AUTH_FAILED    "auth_failed"
+#define ERROR_CODE_PAIRING_REFUSED "pairing_refused"
 #define ERROR_CODE_CONNECT_FAILED "connect_failed"
 #define ERROR_CODE_START_FAILED   "start_failed"
 #define ERROR_CODE_FLUSH_FAILED   "flush_failed"
@@ -1701,6 +1702,8 @@ static int run_airplay2(cli_config_t *cfg)
         const char *code = ERROR_CODE_CONNECT_FAILED;
         if (kind == AP2_CONNECT_ERROR_AUTH_REQUIRED) code = ERROR_CODE_AUTH_REQUIRED;
         else if (kind == AP2_CONNECT_ERROR_AUTH_FAILED) code = ERROR_CODE_AUTH_FAILED;
+        else if (kind == AP2_CONNECT_ERROR_PAIRING_REFUSED)
+            code = ERROR_CODE_PAIRING_REFUSED;
         if (local_network_blocked(cfg->host, cfg->port))
             detail = LOCAL_NETWORK_BLOCKED_DETAIL;
         status_error_ex(code, http, detail,
