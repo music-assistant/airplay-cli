@@ -326,13 +326,10 @@ struct ap2cl_s {
                                      join, so the retained content lands on
                                      the group timeline (see
                                      ap2cl_content_skip_bytes) */
-    bool content_paused;          /* splice pause: the content is paused but
-                                     the wire stays fed (state remains
-                                     AP2_STREAMING), so the MRP playback state
-                                     needs its own truth */
-    bool content_stopped;         /* splice standby: the content is stopped
-                                     (parked) on the same armed-line shape as
-                                     content_paused, published as paused */
+    bool content_paused;          /* splice pause or standby park: the content
+                                     is paused but the wire stays fed (state
+                                     remains AP2_STREAMING), so the MRP
+                                     playback state needs its own truth */
     uint64_t reanchor_shifted_frames; /* cumulative shift since the last start/
                                         * resume, for [STATUS] REANCHOR */
     /* Clock verification of a start committed before the receiver's first
@@ -4052,7 +4049,6 @@ ap2_commit_result_t ap2cl_start(struct ap2cl_s *p, uint64_t start_unix_ms,
     bool join = p->start_join_pending;
     p->start_join_pending = false;
     p->content_paused = false;
-    p->content_stopped = false;
     ap2_content_skip_reset(p, "START");
     uint64_t ntp_start = 0;
     bool clock_cold = false;
@@ -4141,7 +4137,6 @@ void ap2cl_standby(struct ap2cl_s *p)
     if (!p || p->state == AP2_DOWN) return;
     ap2_clock_verify_disarm(p);
     p->content_paused = false;
-    p->content_stopped = false;
     ap2_content_skip_reset(p, "standby");
     if (p->flow != FLOW_NATIVE_AP2) {
         ap2_raop_head_reset(p);
@@ -4152,11 +4147,11 @@ void ap2cl_standby(struct ap2cl_s *p)
     if (p->splice_timeline) {
         /* Splice park: the client stays AP2_STREAMING and the audio loop
          * keeps the line fed with encoded silence — draining the shallow
-         * queue here is the underrun noise trigger. content_stopped publishes
+         * queue here is the underrun noise trigger. content_paused publishes
          * the park as paused, freezing the receiver's progress; the frozen
          * anchor line survives the park for a hot-splice resume. */
-        LOG_INFO("[AP2] splice standby: content stopped, keeping the line fed");
-        p->content_stopped = true;
+        LOG_INFO("[AP2] splice standby: content parked, keeping the line fed");
+        p->content_paused = true;
         p->splice_pad_frames = 0;
         return;
     }
@@ -4259,7 +4254,6 @@ ap2_commit_result_t ap2cl_resume(struct ap2cl_s *p, uint64_t start_unix_ms,
     bool join = p->start_join_pending;
     p->start_join_pending = false;
     p->content_paused = false;
-    p->content_stopped = false;
     ap2_content_skip_reset(p, "resume");
 
     if (p->flow != FLOW_NATIVE_AP2) {
@@ -4949,7 +4943,6 @@ void ap2cl_log_diagnostics(struct ap2cl_s *p)
 void ap2cl_pause(struct ap2cl_s *p)
 {
     if (!p) return;
-    p->content_stopped = false;
     if (p->raopcl) {
         ap2_raop_head_reset(p);
         raopcl_pause(p->raopcl);
@@ -5004,7 +4997,6 @@ void ap2cl_play(struct ap2cl_s *p)
 {
     if (!p) return;
     p->content_paused = false;
-    p->content_stopped = false;
     if (p->raopcl) {
         ap2_raop_head_reset(p);
         int lat = raopcl_latency(p->raopcl);
@@ -5117,7 +5109,6 @@ void ap2cl_stop(struct ap2cl_s *p)
     if (!p) return;
     ap2_clock_verify_disarm(p);
     p->content_paused = false;
-    p->content_stopped = false;
     ap2_content_skip_reset(p, "stop");
     if (p->raopcl) {
         ap2_raop_head_reset(p);
@@ -5389,14 +5380,14 @@ static bool ap2_native_send_metadata(struct ap2cl_s *p, const char *title,
 
 /* Playback state to publish: the splice keepalive keeps the client
  * AP2_STREAMING through content pauses and standby parks, so the published
- * state follows the content flags, not the wire. */
+ * state follows the content flag, not the wire. */
 static ap2_mrp_playback_state_t ap2_mrp_current_playback_state(
     struct ap2cl_s *p)
 {
     /* A parked session is paused to the listener: published as stopped, the
      * receiver gets no rate-0 timeline and keeps counting its progress bar
      * through the park, then jumps back once the resume sends a position. */
-    if (p->state == AP2_PAUSED || p->content_paused || p->content_stopped)
+    if (p->state == AP2_PAUSED || p->content_paused)
         return AP2_MRP_PLAYBACK_PAUSED;
     return p->state == AP2_STREAMING ? AP2_MRP_PLAYBACK_PLAYING
                                      : AP2_MRP_PLAYBACK_STOPPED;
@@ -5940,7 +5931,7 @@ bool ap2cl_set_progress(struct ap2cl_s *p, int elapsed_s, int duration_s)
     pthread_mutex_lock(&p->mrp_lock);
     ap2_mrp_ready(p);
     bool have_mrp = p->mrp != NULL;
-    /* The content flags, not the wire state, decide the published rate: a
+    /* The content flag, not the wire state, decides the published rate: a
      * splice pause keeps the client AP2_STREAMING with content_paused set. */
     if (p->mrp)
         ap2_mrp_set_progress(p->mrp, elapsed_s * 1000, duration_s * 1000,
