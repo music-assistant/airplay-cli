@@ -281,7 +281,8 @@ ap2_commit_result_t ap2cl_resume(struct ap2cl_s *p, uint64_t start_unix_ms,
  * content while the armed line keeps carrying silence (an underrun while
  * armed is an audible noise trigger); the stock path discards buffered audio
  * and drops to CONNECTED awaiting the next warm flush. The caller publishes
- * the stopped playback state afterwards (ap2cl_mrp_publish_playback_state). */
+ * the playback state afterwards (ap2cl_mrp_publish_playback_state): paused
+ * for a splice park, stopped on the stock path. */
 void ap2cl_standby(struct ap2cl_s *p);
 
 /* Send a chunk of PCM audio data.

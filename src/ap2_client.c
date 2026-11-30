@@ -4114,7 +4114,8 @@ ap2_commit_result_t ap2cl_start(struct ap2cl_s *p, uint64_t start_unix_ms,
  * parks members through standby), and a line kept hot makes the next resume
  * a splice instead of a fresh anchor. The stock path discards buffered audio
  * with an RTSP FLUSH and drops back to CONNECTED so a later warm flush can
- * restart. The stopped playback state is left for the caller to publish
+ * restart. The playback state (paused for a splice park, stopped on the
+ * stock path) is left for the caller to publish
  * (ap2cl_mrp_publish_playback_state) once the audio send path is released;
  * the session engine's idle timeout still ends a park that nothing ever
  * resumes. */

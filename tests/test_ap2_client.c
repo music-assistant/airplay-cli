@@ -1607,7 +1607,7 @@ static void test_splice_timeline_warm_path(void)
      * underrun while the session stays armed is itself an audible noise
      * trigger on Apple receivers (the pop at a group pause press, which
      * parks members through standby), so the audio loop must keep feeding
-     * the line silence; only the published playback state stops. */
+     * the line silence; only the published playback state pauses. */
     ap2cl_standby(client);
     assert(ap2cl_state(client) == AP2_STREAMING);
     assert(ap2cl_splice_hot(client));
