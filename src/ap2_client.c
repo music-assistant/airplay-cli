@@ -5384,9 +5384,10 @@ static bool ap2_native_send_metadata(struct ap2cl_s *p, const char *title,
 static ap2_mrp_playback_state_t ap2_mrp_current_playback_state(
     struct ap2cl_s *p)
 {
-    /* A parked session is paused to the listener: published as stopped, the
-     * receiver gets no rate-0 timeline and keeps counting its progress bar
-     * through the park, then jumps back once the resume sends a position. */
+    /* A parked session is paused to the listener: were it published as
+     * stopped, the receiver would get no rate-0 timeline and keep counting
+     * its progress bar through the park, then jump back once the resume
+     * sends a position. */
     if (p->state == AP2_PAUSED || p->content_paused)
         return AP2_MRP_PLAYBACK_PAUSED;
     return p->state == AP2_STREAMING ? AP2_MRP_PLAYBACK_PLAYING
