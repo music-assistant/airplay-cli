@@ -187,6 +187,9 @@ RAOP_LIFECYCLE_TEST_DEFINES = \
 	-Draopcl_is_sane=ap2_test_raopcl_is_sane
 RAOP_SESSION_TEST = build/tests/test_raop_session
 ANNOUNCE_TEST = build/tests/test_announce
+RTSP_ANNOUNCE_TEST = build/tests/test_raop_rtsp_announce
+RTSP_ANNOUNCE_TEST_OBJECTS = $(BUILDDIR)/rtsp_client.o $(BUILDDIR)/aes.o $(BUILDDIR)/aes_ctr.o \
+	$(BUILDDIR)/cross_net.o $(BUILDDIR)/cross_util.o $(BUILDDIR)/cross_log.o
 
 all: directory $(EXECUTABLE)
 
@@ -263,7 +266,8 @@ no_sanitizer_report = case "$(1)" in *Sanitizer*|*"runtime error:"*) \
 
 test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT_TEST) \
 		$(SESSION_TEST) $(PTP_TEST) $(PEERS_TEST) $(HOST_CLOCK_TEST) $(TEST_EXECUTABLE) \
-		$(RAOP_LIFECYCLE_TEST_EXECUTABLE) $(RAOP_SESSION_TEST) $(ANNOUNCE_TEST)
+		$(RAOP_LIFECYCLE_TEST_EXECUTABLE) $(RAOP_SESSION_TEST) $(ANNOUNCE_TEST) \
+		$(RTSP_ANNOUNCE_TEST)
 	$(TIMELINE_TEST)
 	$(EVENT_TEST)
 	$(IO_TEST)
@@ -277,6 +281,7 @@ test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT
 	$(RAOP_LIFECYCLE_TEST_EXECUTABLE)
 	$(RAOP_SESSION_TEST)
 	$(ANNOUNCE_TEST)
+	$(RTSP_ANNOUNCE_TEST)
 	python3 tests/mrp_artwork_matrix.py --help >/dev/null
 	@missing_pipe="$$($(EXECUTABLE) --protocol raop \
 		127.0.0.1 2>&1 || true)"; \
@@ -336,6 +341,11 @@ $(ANNOUNCE_TEST): tests/test_announce.c src/announce.c src/announce.h Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(TEST_CFLAGS) -Isrc tests/test_announce.c src/announce.c \
 		$(EXTRA_LDFLAGS) -lm -o $@
+
+$(RTSP_ANNOUNCE_TEST): tests/test_raop_rtsp_announce.c $(RTSP_ANNOUNCE_TEST_OBJECTS) Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(TEST_CFLAGS) $(INCLUDE) $< $(RTSP_ANNOUNCE_TEST_OBJECTS) \
+		$(OPENSSL)/libopenssl.a $(LDFLAGS) -o $@
 
 $(SESSION_TEST): tests/test_ap2_session.c src/ap2_session.c src/ap2_session.h \
 		src/ap2_io.c src/ap2_io.h Makefile
