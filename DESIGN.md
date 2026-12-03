@@ -681,6 +681,9 @@ command. Bytes of the tail that are still on their way in (in the pipe, in the
 caller's write buffer) are discarded as they arrive. Audio written after the
 command that was read already stays, and the tail is cut out in front of it.
 The caller therefore neither holds its writes back nor waits for the answer.
+The command does have to be handled before any audio written after it is
+taken off the queue for sending: seconds for a caller that writes seconds
+ahead, about one packet when the queue is nearly empty.
 A replacement keeps one of four slots until everything it discards has
 arrived. A later one that starts at or before it takes its place; one that
 starts behind it needs a slot of its own.
@@ -703,23 +706,32 @@ on the timeline.
 **Answer.** Exactly one per `ACTION=REPLACE`:
 
 ```
-[STATUS] replaced requested_bytes=<n> late_bytes=<n> head_unix_ms=<ms>
+[STATUS] replaced requested_bytes=<n> late_bytes=<n> [head_unix_ms=<ms>]
 ```
 
 `late_bytes` is how far behind the start of the tail the replacement starts
 (0 when all of the tail was replaced), which is how much is discarded from the
 head of the audio written next. It is the part of the tail that had been sent
 already, plus what an earlier late replacement still had to discard when the
-caller replaces again before it wrote that much. `head_unix_ms` is the audible
-instant of the first frame that was not sent yet when the command ran, the
-earliest point a replacement can start at; it is left out while the stream is
-not playing and on RAOP until a chunk went out after a re-anchor.
+caller replaces again before it wrote that much.
+
+`head_unix_ms` is optional: it is left out while the stream is not playing and
+on RAOP until a chunk went out after a re-anchor. It is the audible instant of
+the first frame that was not sent yet, the earliest point a replacement can
+start at. It is read after the cut was made, so it can be up to one chunk later
+than the point the replacement really starts at: an upper bound, the safe side
+for a caller that aims its next cut by it.
+
+A corrected join (§6) that still has content to cut, in the first second of a
+native join on a cold clock, takes it off the start of a replacement aimed
+before the head as well. `late_bytes` leaves that out; `head_unix_ms` is the
+corrected head already.
 
 The command is refused with one non-terminal `replace_failed` error (§3a) and
 changes nothing when there is no live session, the input is closed, the counts
 are not a tail of whole frames, more is said to be on its way in than the
-input queue holds, audio written after the command was sent already (the
-command took seconds to arrive), or all slots are taken.
+input queue holds, audio written after the command was taken off the queue
+before the command was handled, or all slots are taken.
 
 **What it leaves alone.** An announcement clip (§6a) is mixed at the send
 point on the audible timeline, so it plays on over whatever audio comes out of
@@ -745,7 +757,7 @@ refused.
 5. Aim replacements beyond the delivery head: the audible position plus the
    depth of the route in the table above (`warm_lead_ms` on the
    `[STATUS] latency` line for native realtime) and a margin for the command's
-   own travel. Every answer names the head, so a caller can check its aim.
+   own travel. The head on the answer lets a caller check its aim.
 6. Give every process its own command, with its own two counts, when one
    speaker set is fed by several.
 

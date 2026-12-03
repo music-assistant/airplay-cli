@@ -299,12 +299,12 @@ stdin, the single persistent audio input for the whole process lifetime.
   the audio before the command from the audio after it, whichever it reads
   first. Both are whole frames. Nothing is sent to the receiver and the
   timeline stays where it is, on every route. Answered
-  `[STATUS] replaced requested_bytes=<n> late_bytes=<n> head_unix_ms=<ms>`:
+  `[STATUS] replaced requested_bytes=<n> late_bytes=<n> [head_unix_ms=<ms>]`:
   `late_bytes` is how far behind the start of the tail the replacement starts,
   because the audio before that had been sent already; that much is discarded
-  from the head of the audio written next. `head_unix_ms` is the audible
-  instant of the first frame that had not been sent, and is left out while
-  that is unknown.
+  from the head of the audio written next. The optional `head_unix_ms` is the
+  audible instant of the first frame that had not been sent, or up to one
+  chunk later, and is left out while that is unknown.
   Keep writing after the command, there is no need to wait for the answer.
   `DESIGN.md` §6b has the full contract.
 - Session lifecycle: `ACTION=STANDBY` (silence the receiver, keep the connection

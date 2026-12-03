@@ -360,8 +360,7 @@ static const char *replace_tail(struct ap2_session_s *s, uint64_t tail_bytes,
     uint64_t from = taken_in + (ahead - taken_ahead);
     int kept = 0;
     for (; kept < s->skip_count && s->skips[kept].from < from; kept++)
-        from += min_u64(s->skips[kept].until, written_bytes) -
-                s->skips[kept].from;
+        from += s->skips[kept].until - s->skips[kept].from;
     uint64_t until = written_bytes + late;
     if (until > from && kept == SKIPS_MAX)
         return "too many replacements are pending";

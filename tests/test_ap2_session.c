@@ -642,9 +642,6 @@ static void test_destroy_is_prompt_with_open_writer(void)
     assert(close(write_fd) == 0);
 }
 
-/* A transport reporting its frozen-head instant gets it onto the flushed ack
- * (splice members ride it so the caller anchors warm starts beyond the head);
- * transports without the optional op keep the plain ack. */
 /* ---- REPLACE: frames that carry their own place in the stream ---- */
 
 #define FRAME 4u   /* one little-endian word: version << 24 | timeline position */
@@ -816,6 +813,39 @@ static void test_replace_inside_sent_audio_starts_late(void)
     assert(ap2_session_replace(session, 6 * FRAME, 23 * FRAME, &late, NULL));
     assert(late == 4 * FRAME);
     expect_frames(session, 3, 13, 4);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* A command can be handled after the audio written behind it arrived, with
+ * the head of that audio discarded for an earlier, late cut. Only the rest of
+ * it is expected in the queue, and the cut is made in front of it. */
+static void test_replace_behind_audio_a_late_one_discarded(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 0;
+
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    feed_frames(write_fd, 0, 0, 10);
+    expect_frames(session, 0, 0, 8);
+    /* Cut at frame 4, with frames 0-7 gone: the next 4 frames written go. */
+    assert(ap2_session_replace(session, 6 * FRAME, 10 * FRAME, &late, NULL));
+    assert(late == 4 * FRAME);
+    feed_frames(write_fd, 1, 4, 3);
+
+    /* The cut at frame 5 is sent with 13 frames written, and handled after
+     * the 10 frames behind it arrived. The first of those was discarded for
+     * the cut before, and frames 6 and 7 come out of the queue. */
+    feed_frames(write_fd, 2, 5, 10);
+    usleep(50000);
+    assert(ap2_session_replace(session, 2 * FRAME, 13 * FRAME, &late, NULL));
+    assert(late == 3 * FRAME);
+    expect_frames(session, 2, 8, 7);
     expect_nothing_queued(session);
 
     ap2_session_destroy(session);
@@ -1009,6 +1039,68 @@ static void test_replace_after_a_flush_of_a_full_ring(void)
     assert(close(write_fd) == 0);
 }
 
+#define RING_FRAMES ((1u << 20) / FRAME)   /* what the ring of a session holds */
+
+/* Run `count` frames of version 0 through the session, from timeline 0 on,
+ * which leaves the ring's read and write positions that far into it. */
+static void pass_frames(struct ap2_session_s *session, int write_fd,
+                        uint32_t count)
+{
+    enum { CHUNK = 64 };   /* frames per read, the most read_exact() takes */
+    uint8_t *frames = malloc((size_t)count * FRAME);
+    assert(frames);
+    for (uint32_t i = 0; i < count; i++) put_frame(frames + i * FRAME, 0, i);
+    feed(write_fd, frames, (size_t)count * FRAME);
+    for (uint32_t done = 0; done < count; done += CHUNK) {
+        uint32_t n = count - done < CHUNK ? count - done : CHUNK;
+        read_exact(session, frames + done * FRAME, n * FRAME);
+    }
+    free(frames);
+}
+
+/* A queue of frames that stay, frames that are cut and frames written behind
+ * the command. */
+enum { KEPT = 2, CUT = 2, NEWER = 4 };
+
+/* Cut that queue with the end of the ring's memory `end` frames into it. */
+static void replace_with_the_ring_end_in_the_queue(uint32_t end)
+{
+    enum { MORE = 3 };   /* written after the cut was made */
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    uint32_t first = RING_FRAMES - end;
+    pass_frames(session, write_fd, first);
+
+    feed_frames(write_fd, 0, first, KEPT + CUT);
+    feed_frames(write_fd, 1, first + KEPT, NEWER);
+    usleep(50000);
+    assert(ap2_session_replace(session, CUT * FRAME,
+                               (uint64_t)(first + KEPT + CUT) * FRAME, &late,
+                               NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 1, first + KEPT + NEWER, MORE);
+    expect_frames(session, 0, first, KEPT);
+    expect_frames(session, 1, first + KEPT, NEWER + MORE);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* The queue runs across the end of the ring's memory: the audio behind the
+ * cut moves up to the audio in front of it, whether that end lies in the cut
+ * or in the audio behind it. */
+static void test_replace_across_the_end_of_the_ring(void)
+{
+    for (uint32_t end = KEPT + 1; end <= KEPT + CUT + NEWER; end++)
+        replace_with_the_ring_end_in_the_queue(end);
+}
+
 /* Random writes, partial deliveries, reads and replacements against the one
  * rule that matters: every frame that comes out is on its own timeline
  * position, in the newest version written for it by a replacement that was
@@ -1164,6 +1256,9 @@ static void test_replace_keeps_the_timeline_under_random_use(void)
     for (uint32_t seed = 1; seed <= 100; seed++) run_random_replacements(seed);
 }
 
+/* A transport reporting its frozen-head instant gets it onto the flushed ack
+ * (splice members ride it so the caller anchors warm starts beyond the head);
+ * transports without the optional op keep the plain ack. */
 static uint64_t warm_head_fixed(void *transport)
 {
     (void)transport;
@@ -1220,10 +1315,12 @@ int main(void)
     test_replace_covers_audio_still_on_its_way_in();
     test_replace_cuts_in_front_of_newer_audio();
     test_replace_inside_sent_audio_starts_late();
+    test_replace_behind_audio_a_late_one_discarded();
     test_replace_refused_changes_nothing();
     test_replace_around_flush_and_standby();
     test_replace_with_a_full_ring();
     test_replace_after_a_flush_of_a_full_ring();
+    test_replace_across_the_end_of_the_ring();
     test_replace_keeps_the_timeline_under_random_use();
     puts("AP2 session flush-and-refill tests passed");
     return 0;
