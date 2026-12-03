@@ -706,16 +706,20 @@ on the timeline.
 [STATUS] replaced requested_bytes=<n> late_bytes=<n> head_unix_ms=<ms>
 ```
 
-`late_bytes` is the part of the tail that had been sent already (0 when all of
-it was replaced). `head_unix_ms` is the audible instant of the first frame that
-was not sent yet when the command ran, the earliest point a replacement can
-start at; it is left out while the stream is not playing and on RAOP until a
-chunk went out after a re-anchor. The command is refused with one non-terminal
-`replace_failed` error (§3a) and changes nothing when there is no live
-session, the input is closed, the counts are not a tail of whole frames, more
-is said to be on its way in than the input queue holds, audio written after
-the command was sent already (the command took seconds to arrive), or all
-slots are taken.
+`late_bytes` is how far behind the start of the tail the replacement starts
+(0 when all of the tail was replaced), which is how much is discarded from the
+head of the audio written next. It is the part of the tail that had been sent
+already, plus what an earlier late replacement still had to discard when the
+caller replaces again before it wrote that much. `head_unix_ms` is the audible
+instant of the first frame that was not sent yet when the command ran, the
+earliest point a replacement can start at; it is left out while the stream is
+not playing and on RAOP until a chunk went out after a re-anchor.
+
+The command is refused with one non-terminal `replace_failed` error (§3a) and
+changes nothing when there is no live session, the input is closed, the counts
+are not a tail of whole frames, more is said to be on its way in than the
+input queue holds, audio written after the command was sent already (the
+command took seconds to arrive), or all slots are taken.
 
 **What it leaves alone.** An announcement clip (§6a) is mixed at the send
 point on the audible timeline, so it plays on over whatever audio comes out of

@@ -198,9 +198,10 @@ bool ap2_session_flush(struct ap2_session_s *s);
  * Take back the tail of the audio the caller wrote, so that what it writes
  * next takes its place: the first byte written after the call is the first
  * byte of the replaced span. Only audio that was not read for sending yet can
- * be taken back. The part of the tail that was is left as it is, and the same
- * amount is discarded from the head of what the caller writes next, so the
- * audio behind it keeps its place on the timeline.
+ * be taken back. A tail that reaches further is replaced from the first byte
+ * that was not, and as much as the replacement starts late is discarded from
+ * the head of what the caller writes next, so the audio behind it keeps its
+ * place on the timeline.
  *
  * The call may run before or after the input bytes around it are read:
  * written_bytes tells which ones the caller wrote before it. The caller neither
@@ -210,8 +211,12 @@ bool ap2_session_flush(struct ap2_session_s *s);
  *                    caller wrote. Whole frames.
  * :param written_bytes: All bytes the caller wrote to the input since the
  *                       session was created, that tail included. Whole frames.
- * :param late_bytes: Set to the part of the tail that was read for sending
- *                    already (0 when all of it was taken back).
+ * :param late_bytes: Set to how far behind the start of the tail the
+ *                    replacement starts, which is how much of what the caller
+ *                    writes next is discarded (0 when all of the tail was
+ *                    taken back). It is more than the part of the tail that
+ *                    was read for sending when an earlier replacement still
+ *                    had audio to discard.
  * :param error: Set to the reason when the call returns false.
  * :return: False when nothing was changed: the session ended, the input is
  *          closed, the counts cannot be right, audio written after the call

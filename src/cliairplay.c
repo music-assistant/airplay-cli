@@ -797,6 +797,20 @@ static uint64_t delivery_head_unix_ms(const cli_config_t *cfg)
                          (uint64_t)cfg->sample_rate;
 }
 
+/* A byte count staged for ACTION=REPLACE. A value that is not a whole number
+ * of bytes is staged as 0, which the command refuses. */
+static uint64_t replace_byte_count(const char *key, const char *value)
+{
+    char *end = NULL;
+    errno = 0;
+    unsigned long long count = strtoull(value, &end, 10);
+    if (*value < '0' || *value > '9' || *end != '\0' || errno == ERANGE) {
+        LOG_WARN("Ignoring %s=%s: not a whole number of bytes", key, value);
+        return 0;
+    }
+    return count;
+}
+
 /* ACTION=REPLACE: take back the staged tail of the audio written to stdin, so
  * that what the caller writes next takes its place. Only the input queue is
  * touched: the transport, the timeline and an active clip stay as they are. */
@@ -808,18 +822,19 @@ static void handle_replace(const cli_config_t *cfg)
     g_pend_replace_written_bytes = 0;
 
     uint64_t late_bytes = 0;
-    uint64_t head_ms = 0;
     const char *reject = NULL;
-    /* The send lock keeps the reported head and the queue it belongs to in
-     * step: the audio loop reads a chunk and sends it under the same lock. */
-    pthread_mutex_lock(&g_audio_send_lock);
-    bool replaced = ap2_session_replace(g_session, tail_bytes, written_bytes,
-                                        &late_bytes, &reject);
-    if (replaced) head_ms = delivery_head_unix_ms(cfg);
-    pthread_mutex_unlock(&g_audio_send_lock);
-    if (!replaced) {
+    /* Made without the send lock, which the audio loop keeps while it waits
+     * for input: audio written right behind the command would be sent before
+     * the replacement. The session keeps the cut and the loop's reads apart. */
+    if (!ap2_session_replace(g_session, tail_bytes, written_bytes, &late_bytes,
+                             &reject)) {
         status_error_ex(ERROR_CODE_REPLACE_FAILED, 0, reject, "REPLACE failed");
-    } else if (head_ms) {
+        return;
+    }
+    pthread_mutex_lock(&g_audio_send_lock);
+    uint64_t head_ms = delivery_head_unix_ms(cfg);
+    pthread_mutex_unlock(&g_audio_send_lock);
+    if (head_ms) {
         status_print("[STATUS] replaced requested_bytes=%" PRIu64
                      " late_bytes=%" PRIu64 " head_unix_ms=%" PRIu64,
                      tail_bytes, late_bytes, head_ms);
@@ -939,9 +954,9 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
     } else if (strcmp(key, "ACTION") == 0 && strcmp(value, "ANNOUNCE") == 0) {
         handle_announce(cfg);
     } else if (strcmp(key, "REPLACE_TAIL_BYTES") == 0) {
-        g_pend_replace_tail_bytes = strtoull(value, NULL, 10);
+        g_pend_replace_tail_bytes = replace_byte_count(key, value);
     } else if (strcmp(key, "REPLACE_WRITTEN_BYTES") == 0) {
-        g_pend_replace_written_bytes = strtoull(value, NULL, 10);
+        g_pend_replace_written_bytes = replace_byte_count(key, value);
     } else if (strcmp(key, "ACTION") == 0 && strcmp(value, "REPLACE") == 0) {
         handle_replace(cfg);
     } else if (strcmp(key, "ACTION") == 0 && strcmp(value, "START") == 0) {
