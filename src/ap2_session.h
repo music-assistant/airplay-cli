@@ -30,6 +30,10 @@
  *                         ring, drain the input to EAGAIN; stream goes
  *                         idle-primed (keeps buffering, sends nothing) until
  *                         the next START. Emits `[STATUS] flushed`.
+ *   REPLACE            -> take back the tail of the audio the caller already
+ *                         wrote, as far as it was not sent yet; what the
+ *                         caller writes next takes its place on the timeline.
+ *                         The transport is not involved
  *   STANDBY            -> stop playback, keep the connection warm
  *   END                -> real teardown (DISCONNECT / idle timeout)
  *
@@ -54,7 +58,11 @@
  *                             fresh session cleanly; moving one member of a
  *                             group origin would desync it). Cleared after
  *                             each START.
- *   ACTION=START|FLUSH|STANDBY|DISCONNECT
+ *   REPLACE_TAIL_BYTES=<n>    the next REPLACE takes back this much audio,
+ *                             counted back from the end of what was written
+ *   REPLACE_WRITTEN_BYTES=<n> all bytes written to the input since the process
+ *                             started, that tail included
+ *   ACTION=START|FLUSH|REPLACE|STANDBY|DISCONNECT
  *
  * Status lines (stderr):
  *   [STATUS] playing elapsed_ms=<ms>   (elapsed since the current START anchor)
@@ -157,6 +165,7 @@ typedef struct {
  *
  * :param ops: transport quiesce/flush/commit/resume/stop + status callbacks.
  * :param byte_rate: PCM byte rate of the input format (ring sizing/timing).
+ * :param frame_bytes: Size of one PCM frame of the input format.
  * :param ready_bytes: buffered PCM required before the one-shot audio status.
  * :param idle_timeout_ms: end the session after this long without the caller
  *                         driving it — the pre-start and post-flush idle
@@ -171,6 +180,7 @@ typedef struct {
  */
 struct ap2_session_s *ap2_session_create(const ap2_session_ops_t *ops,
                                          unsigned byte_rate,
+                                         unsigned frame_bytes,
                                          unsigned ready_bytes,
                                          int idle_timeout_ms, int input_fd);
 void ap2_session_destroy(struct ap2_session_s *s);
@@ -184,6 +194,32 @@ ap2_commit_result_t ap2_session_start(struct ap2_session_s *s,
                                       uint64_t start_unix_ms,
                                       uint64_t *at_unix_ms);
 bool ap2_session_flush(struct ap2_session_s *s);
+/*
+ * Take back the tail of the audio the caller wrote, so that what it writes
+ * next takes its place: the first byte written after the call is the first
+ * byte of the replaced span. Only audio that was not read for sending yet can
+ * be taken back. The part of the tail that was is left as it is, and the same
+ * amount is discarded from the head of what the caller writes next, so the
+ * audio behind it keeps its place on the timeline.
+ *
+ * The call may run before or after the input bytes around it are read:
+ * written_bytes tells which ones the caller wrote before it. The caller neither
+ * has to hold its writes back nor wait for the result.
+ *
+ * :param tail_bytes: Audio to take back, counted back from the end of what the
+ *                    caller wrote. Whole frames.
+ * :param written_bytes: All bytes the caller wrote to the input since the
+ *                       session was created, that tail included. Whole frames.
+ * :param late_bytes: Set to the part of the tail that was read for sending
+ *                    already (0 when all of it was taken back).
+ * :param error: Set to the reason when the call returns false.
+ * :return: False when nothing was changed: the session ended, the input is
+ *          closed, the counts cannot be right, audio written after the call
+ *          was read for sending already, or too many replacements are pending.
+ */
+bool ap2_session_replace(struct ap2_session_s *s, uint64_t tail_bytes,
+                         uint64_t written_bytes, uint64_t *late_bytes,
+                         const char **error);
 bool ap2_session_standby(struct ap2_session_s *s);
 /* Bound a standby park by timeout_ms instead of the idle timeout; 0 restores
  * the idle timeout. Only the STANDBY state uses it: the pre-start, post-flush

@@ -432,6 +432,7 @@ static void clock_verify_tick(void)
 #define ERROR_CODE_PAUSE_FAILED   "pause_failed"
 #define ERROR_CODE_STOP_FAILED    "stop_failed"
 #define ERROR_CODE_ANNOUNCE_FAILED "announce_failed"
+#define ERROR_CODE_REPLACE_FAILED "replace_failed"
 
 /*
  * Report a failure as one machine-readable line followed by the
@@ -516,6 +517,10 @@ static void raop_head_reset(void)
     g_raop_last_playtime = 0;
     g_raop_last_chunk_frames = 0;
 }
+
+/* Staged values of the next ACTION=REPLACE. */
+static uint64_t g_pend_replace_tail_bytes = 0;
+static uint64_t g_pend_replace_written_bytes = 0;
 
 static void remote_command_event(
     ap2_remote_command_t command, int64_t value_ms, void *userdata)
@@ -773,6 +778,57 @@ static void handle_announce(const cli_config_t *cfg)
     free(path);
 }
 
+/* Audible instant of the next frame of content the audio loop sends, 0 while
+ * the stream is not playing or the head is unknown. Caller holds
+ * g_audio_send_lock. */
+static uint64_t delivery_head_unix_ms(const cli_config_t *cfg)
+{
+    if (g_status != STATUS_PLAYING ||
+        ap2_session_state(g_session) != AP2_SESSION_PLAYING)
+        return 0;
+    if (cfg->protocol == PROTO_RAOP)
+        return raop_session_next_head_unix_ms(g_raop_last_playtime,
+                                              g_raop_last_chunk_frames,
+                                              (uint32_t)cfg->sample_rate);
+    uint64_t head_ms = g_ap2cl ? ap2cl_head_audible_unix_ms(g_ap2cl) : 0;
+    if (!head_ms) return 0;
+    /* Silence the splice timeline owes the wire comes before the content. */
+    return head_ms + (uint64_t)ap2cl_splice_pad_frames(g_ap2cl) * 1000ULL /
+                         (uint64_t)cfg->sample_rate;
+}
+
+/* ACTION=REPLACE: take back the staged tail of the audio written to stdin, so
+ * that what the caller writes next takes its place. Only the input queue is
+ * touched: the transport, the timeline and an active clip stay as they are. */
+static void handle_replace(const cli_config_t *cfg)
+{
+    uint64_t tail_bytes = g_pend_replace_tail_bytes;
+    uint64_t written_bytes = g_pend_replace_written_bytes;
+    g_pend_replace_tail_bytes = 0;
+    g_pend_replace_written_bytes = 0;
+
+    uint64_t late_bytes = 0;
+    uint64_t head_ms = 0;
+    const char *reject = NULL;
+    /* The send lock keeps the reported head and the queue it belongs to in
+     * step: the audio loop reads a chunk and sends it under the same lock. */
+    pthread_mutex_lock(&g_audio_send_lock);
+    bool replaced = ap2_session_replace(g_session, tail_bytes, written_bytes,
+                                        &late_bytes, &reject);
+    if (replaced) head_ms = delivery_head_unix_ms(cfg);
+    pthread_mutex_unlock(&g_audio_send_lock);
+    if (!replaced) {
+        status_error_ex(ERROR_CODE_REPLACE_FAILED, 0, reject, "REPLACE failed");
+    } else if (head_ms) {
+        status_print("[STATUS] replaced requested_bytes=%" PRIu64
+                     " late_bytes=%" PRIu64 " head_unix_ms=%" PRIu64,
+                     tail_bytes, late_bytes, head_ms);
+    } else {
+        status_print("[STATUS] replaced requested_bytes=%" PRIu64
+                     " late_bytes=%" PRIu64, tail_bytes, late_bytes);
+    }
+}
+
 static void handle_command(const char *key, const char *value, cli_config_t *cfg)
 {
     if (strcmp(key, "TITLE") == 0) {
@@ -882,6 +938,12 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
                                       : ANNOUNCE_DEFAULT_DUCK_DB;
     } else if (strcmp(key, "ACTION") == 0 && strcmp(value, "ANNOUNCE") == 0) {
         handle_announce(cfg);
+    } else if (strcmp(key, "REPLACE_TAIL_BYTES") == 0) {
+        g_pend_replace_tail_bytes = strtoull(value, NULL, 10);
+    } else if (strcmp(key, "REPLACE_WRITTEN_BYTES") == 0) {
+        g_pend_replace_written_bytes = strtoull(value, NULL, 10);
+    } else if (strcmp(key, "ACTION") == 0 && strcmp(value, "REPLACE") == 0) {
+        handle_replace(cfg);
     } else if (strcmp(key, "ACTION") == 0 && strcmp(value, "START") == 0) {
         /* The verified start contract: the ack always reports the true
          * scheduled instant, so the caller compares it with the request,
@@ -1285,6 +1347,7 @@ static bool start_stream_session(cli_config_t *cfg, int input_bpf,
     };
     g_session = ap2_session_create(
         &ops, (unsigned)cfg->sample_rate * (unsigned)input_bpf,
+        (unsigned)input_bpf,
         (unsigned)frames_per_chunk * (unsigned)input_bpf,
         SESSION_IDLE_TIMEOUT_MS, STDIN_FILENO);
     if (!g_session) {

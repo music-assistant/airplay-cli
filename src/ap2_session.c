@@ -35,6 +35,7 @@ extern log_level *loglevel;
 #define SRING_MIN_BYTES   (1u << 20)   /* 1 MiB floor */
 #define SRING_SECONDS     4            /* ring depth in media time */
 #define READER_POLL_MS    30           /* input poll slice; bounds pause latency */
+#define SKIPS_MAX         4            /* replacements whose tail is still on its way in */
 
 /* The single input ring, filled by the reader thread. */
 typedef struct {
@@ -43,9 +44,16 @@ typedef struct {
     bool eof;        /* input closed (or read error): end of stream */
 } sring_t;
 
+/* Input the reader still has to discard for a replacement, as offsets into
+ * all the input taken since the session was created. */
+typedef struct {
+    uint64_t from, until;
+} skip_t;
+
 struct ap2_session_s {
     ap2_session_ops_t ops;
     unsigned byte_rate;
+    unsigned frame_bytes;
     unsigned ready_bytes;
     int idle_timeout_ms;
     int standby_timeout_ms;    /* >0: a standby park ends after this instead
@@ -69,6 +77,11 @@ struct ap2_session_s {
     uint64_t idle_since_ms;    /* monotonic ms when we last went idle */
     bool audio_seen;           /* first input bytes since create/FLUSH arrived */
     sring_t ring;
+
+    uint64_t input_bytes;      /* input taken so far: queued, discarded, flushed */
+    skip_t skips[SKIPS_MAX];   /* ascending, none of it taken yet */
+    int skip_count;
+    uint64_t replaced_until;   /* where the newest replacement stops discarding */
 };
 
 /* ---- ring helpers (called with s->lock held) ---- */
@@ -112,6 +125,17 @@ static size_t sring_drop(sring_t *r, size_t want)
     return n;
 }
 
+/* Remove `len` queued bytes that end `newer` bytes before the newest one. */
+static void sring_cut(sring_t *r, size_t newer, size_t len)
+{
+    size_t src = (r->wr + r->cap - newer) % r->cap;
+    size_t dst = (src + r->cap - len) % r->cap;
+    for (size_t i = 0; i < newer; i++)
+        r->data[(dst + i) % r->cap] = r->data[(src + i) % r->cap];
+    r->wr = (r->wr + r->cap - len) % r->cap;
+    r->fill -= len;
+}
+
 static size_t sring_push(sring_t *r, const uint8_t *buf, size_t len)
 {
     size_t space = r->cap - r->fill;
@@ -139,19 +163,44 @@ static void emit(struct ap2_session_s *s, const char *fmt, ...)
 
 /* ---- input reader thread (single, persistent) ---- */
 
-/* Read+discard from the fd until it would block. Called by the cmdpipe thread
- * under s->lock with the reader parked, so it has exclusive fd access. */
-static void drain_input_fd(int fd)
+/* Read+discard from the fd until it would block, and return how much that was.
+ * Called by the cmdpipe thread under s->lock with the reader parked, so it has
+ * exclusive fd access. */
+static uint64_t drain_input_fd(int fd)
 {
     uint8_t scratch[16384];
+    uint64_t drained = 0;
     /* Cap the loop so a misbehaving writer that never stops can never wedge the
      * cmdpipe thread; MA stops writing old bytes before FLUSH, so a well-behaved
      * drain terminates on EAGAIN long before this. */
     for (int guard = 0; guard < 100000; guard++) {
         ssize_t n = read(fd, scratch, sizeof(scratch));
         if (n < 0 && errno == EINTR) continue;   /* retry: bytes may remain */
-        if (n <= 0) return;   /* EAGAIN / EOF / error: nothing more to discard */
+        if (n <= 0) break;   /* EAGAIN / EOF / error: nothing more to discard */
+        drained += (uint64_t)n;
     }
+    return drained;
+}
+
+/* Discard what a pending replacement covers at the head of `*len` input bytes
+ * and return how much that was. With nothing to discard there, `*len` is cut
+ * back to the bytes that come before the next discard. */
+static size_t skip_input(struct ap2_session_s *s, size_t *len)
+{
+    if (!s->skip_count) return 0;
+    skip_t *skip = &s->skips[0];
+    if (skip->from > s->input_bytes) {
+        uint64_t before = skip->from - s->input_bytes;
+        if (before < *len) *len = (size_t)before;
+        return 0;
+    }
+    uint64_t left = skip->until - s->input_bytes;
+    size_t skipped = left < *len ? (size_t)left : *len;
+    s->input_bytes += skipped;
+    skip->from = s->input_bytes;
+    if (skipped == left)
+        memmove(skip, skip + 1, (size_t)--s->skip_count * sizeof(*skip));
+    return skipped;
 }
 
 static void *reader_thread(void *arg)
@@ -226,8 +275,15 @@ static void *reader_thread(void *arg)
         size_t off = 0;
         pthread_mutex_lock(&s->lock);
         while (off < (size_t)n && !s->abort && !s->drain_request) {
-            size_t pushed = sring_push(&s->ring, buf + off, (size_t)n - off);
+            size_t len = (size_t)n - off;
+            size_t skipped = skip_input(s, &len);
+            if (skipped) {
+                off += skipped;
+                continue;
+            }
+            size_t pushed = sring_push(&s->ring, buf + off, len);
             off += pushed;
+            s->input_bytes += pushed;
             if (pushed) {
                 pthread_cond_broadcast(&s->can_read);
                 if (!s->audio_seen && s->ring.fill >= s->ready_bytes) {
@@ -240,13 +296,87 @@ static void *reader_thread(void *arg)
                                               s->byte_rate));
                 }
             }
-            if (off < (size_t)n)
+            if (pushed < len)
                 pthread_cond_wait(&s->can_write, &s->lock);
         }
-        pthread_mutex_unlock(&s->lock);
         /* If a drain interrupted the push, the unwritten tail is pre-flush audio
          * and is dropped on purpose. */
+        s->input_bytes += (size_t)n - off;
+        pthread_mutex_unlock(&s->lock);
     }
+    return NULL;
+}
+
+/* ---- replacing queued input (called with s->lock held) ---- */
+
+static uint64_t min_u64(uint64_t a, uint64_t b)
+{
+    return a < b ? a : b;
+}
+
+/* Make the replacement of ap2_session_replace(). Returns why it cannot be
+ * made, NULL once it is. */
+static const char *replace_tail(struct ap2_session_s *s, uint64_t tail_bytes,
+                                uint64_t written_bytes, uint64_t *late_bytes)
+{
+    sring_t *r = &s->ring;
+    uint64_t taken_in = s->input_bytes;
+    if (s->state == AP2_SESSION_ENDED) return "no live session";
+    if (r->eof) return "the input is closed";
+    if (!tail_bytes || tail_bytes > written_bytes ||
+        tail_bytes % s->frame_bytes || written_bytes % s->frame_bytes)
+        return "the byte counts are not a tail of whole frames";
+
+    /* A replacement that came too late for part of its tail discards as much
+     * from the head of the audio that follows: `owed` is what the newest one
+     * takes off the input from written_bytes on. */
+    uint64_t owed = s->replaced_until > written_bytes
+                        ? s->replaced_until - written_bytes : 0;
+    /* The reader can be on either side of the caller's write position:
+     * `ahead` is what was written before the command and is still to arrive,
+     * `newer` what was written after it and is queued already. */
+    uint64_t ahead = 0, newer = 0, owed_taken = 0;
+    if (written_bytes >= taken_in) {
+        ahead = written_bytes - taken_in;
+        if (ahead > r->cap)
+            return "more audio is on its way in than the input can hold";
+        for (int i = 0; i < s->skip_count && s->skips[i].from < written_bytes; i++)
+            ahead -= min_u64(s->skips[i].until, written_bytes) - s->skips[i].from;
+    } else {
+        owed_taken = min_u64(owed, taken_in - written_bytes);
+        newer = taken_in - written_bytes - owed_taken;
+        if (newer > r->fill)
+            return "audio written after the command was sent already";
+    }
+
+    /* Take back as much of the tail as is still unsent: first what is still
+     * to arrive, then what is queued. The rest of it is late. */
+    uint64_t taken = min_u64(tail_bytes + owed, r->fill - newer + ahead);
+    uint64_t taken_ahead = min_u64(taken, ahead);
+    uint64_t late = tail_bytes + owed - taken;
+
+    /* The discard of what is still to arrive starts behind the audio that
+     * stays and the earlier discards in front of that, which stay too. */
+    uint64_t from = taken_in + (ahead - taken_ahead);
+    int kept = 0;
+    for (; kept < s->skip_count && s->skips[kept].from < from; kept++)
+        from += min_u64(s->skips[kept].until, written_bytes) -
+                s->skips[kept].from;
+    uint64_t until = written_bytes + late;
+    if (until > from && kept == SKIPS_MAX)
+        return "too many replacements are pending";
+
+    /* Out of the queue go the queued part of the tail and, right behind it,
+     * the late part's share of the newer audio. */
+    uint64_t late_newer =
+        min_u64(late > owed_taken ? late - owed_taken : 0, newer);
+    sring_cut(r, (size_t)(newer - late_newer),
+              (size_t)(taken - taken_ahead + late_newer));
+    s->skip_count = kept;
+    if (until > from) s->skips[s->skip_count++] = (skip_t){from, until};
+    s->replaced_until = until;
+    pthread_cond_broadcast(&s->can_write);
+    if (late_bytes) *late_bytes = late;
     return NULL;
 }
 
@@ -254,16 +384,19 @@ static void *reader_thread(void *arg)
 
 struct ap2_session_s *ap2_session_create(const ap2_session_ops_t *ops,
                                          unsigned byte_rate,
+                                         unsigned frame_bytes,
                                          unsigned ready_bytes,
                                          int idle_timeout_ms, int input_fd)
 {
     if (!ops || !ops->quiesce || !ops->flush || !ops->commit || !ops->resume ||
-        !ops->stop || !ops->status || !byte_rate || !ready_bytes || input_fd < 0)
+        !ops->stop || !ops->status || !byte_rate || !frame_bytes ||
+        !ready_bytes || input_fd < 0)
         return NULL;
     struct ap2_session_s *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->ops = *ops;
     s->byte_rate = byte_rate;
+    s->frame_bytes = frame_bytes;
     s->ready_bytes = ready_bytes;
     s->idle_timeout_ms = idle_timeout_ms;
     s->input_fd = -1;
@@ -403,7 +536,10 @@ bool ap2_session_flush(struct ap2_session_s *s)
     while (s->reader_started && !s->reader_paused && !s->abort)
         pthread_cond_wait(&s->reader_paused_cond, &s->lock);
     sring_reset(&s->ring);
-    drain_input_fd(s->input_fd);
+    s->input_bytes += drain_input_fd(s->input_fd);
+    /* A replacement still pending was about the audio that just went. */
+    s->skip_count = 0;
+    s->replaced_until = 0;
     /* Re-arm the one-shot audio signal for the next complete packet. */
     s->audio_seen = false;
     /* Release the reader onto the now-empty ring: it buffers the next track
@@ -429,6 +565,20 @@ bool ap2_session_flush(struct ap2_session_s *s)
     else
         emit(s, "[STATUS] flushed");
     return true;
+}
+
+bool ap2_session_replace(struct ap2_session_s *s, uint64_t tail_bytes,
+                         uint64_t written_bytes, uint64_t *late_bytes,
+                         const char **error)
+{
+    const char *refused = "no live session";
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        refused = replace_tail(s, tail_bytes, written_bytes, late_bytes);
+        pthread_mutex_unlock(&s->lock);
+    }
+    if (refused && error) *error = refused;
+    return !refused;
 }
 
 bool ap2_session_standby(struct ap2_session_s *s)

@@ -103,9 +103,9 @@ static void state_init(test_state_t *state)
 
 /* Create a pipe-backed session: the engine reads (a dup of) the pipe read end,
  * the test writes the audio into the returned write end. */
-static struct ap2_session_s *create_session_with_ready(
-    test_state_t *state, unsigned ready_bytes, int idle_timeout_ms,
-    int *write_fd)
+static struct ap2_session_s *create_session_with_format(
+    test_state_t *state, unsigned frame_bytes, unsigned ready_bytes,
+    int idle_timeout_ms, int *write_fd)
 {
     state_init(state);
     ap2_session_ops_t ops = {
@@ -121,12 +121,20 @@ static struct ap2_session_s *create_session_with_ready(
     assert(pipe(input) == 0);
     struct ap2_session_s *session =
         ap2_session_create(
-            &ops, 1000, ready_bytes, idle_timeout_ms, input[0]);
+            &ops, 1000, frame_bytes, ready_bytes, idle_timeout_ms, input[0]);
     assert(session);
     /* The engine owns its own dup of the read end. */
     assert(close(input[0]) == 0);
     *write_fd = input[1];
     return session;
+}
+
+static struct ap2_session_s *create_session_with_ready(
+    test_state_t *state, unsigned ready_bytes, int idle_timeout_ms,
+    int *write_fd)
+{
+    return create_session_with_format(state, 1, ready_bytes, idle_timeout_ms,
+                                      write_fd);
 }
 
 static struct ap2_session_s *create_session(test_state_t *state,
@@ -637,6 +645,525 @@ static void test_destroy_is_prompt_with_open_writer(void)
 /* A transport reporting its frozen-head instant gets it onto the flushed ack
  * (splice members ride it so the caller anchors warm starts beyond the head);
  * transports without the optional op keep the plain ack. */
+/* ---- REPLACE: frames that carry their own place in the stream ---- */
+
+#define FRAME 4u   /* one little-endian word: version << 24 | timeline position */
+
+static void put_frame(uint8_t *out, unsigned version, uint32_t position)
+{
+    uint32_t word = (uint32_t)version << 24 | position;
+    for (unsigned i = 0; i < FRAME; i++) out[i] = (uint8_t)(word >> (8 * i));
+}
+
+/* Write `count` frames of one version, the first at timeline `position`. */
+static void feed_frames(int write_fd, unsigned version, uint32_t position,
+                        uint32_t count)
+{
+    uint8_t frame[FRAME];
+    for (uint32_t i = 0; i < count; i++) {
+        put_frame(frame, version, position + i);
+        feed(write_fd, frame, FRAME);
+    }
+}
+
+/* The next `count` frames out of the session are that version, from `position`. */
+static void expect_frames(struct ap2_session_s *session, unsigned version,
+                          uint32_t position, uint32_t count)
+{
+    uint8_t frame[FRAME];
+    for (uint32_t i = 0; i < count; i++) {
+        put_frame(frame, version, position + i);
+        read_exact(session, frame, FRAME);
+    }
+}
+
+static struct ap2_session_s *create_frame_session(test_state_t *state,
+                                                  int *write_fd)
+{
+    return create_session_with_format(state, FRAME, FRAME, 0, write_fd);
+}
+
+static void expect_nothing_queued(struct ap2_session_s *session)
+{
+    uint8_t frame[FRAME];
+    assert(ap2_session_read(session, frame, FRAME, 50) == 0);
+}
+
+/* The audio from the cut on is replaced by what is written next, with every
+ * frame before it kept: before the first START, and while the stream plays. */
+static void test_replace_takes_back_the_queued_tail(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    feed_frames(write_fd, 0, 0, 10);
+    usleep(50000);
+    assert(ap2_session_replace(session, 4 * FRAME, 10 * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 1, 6, 6);
+
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    expect_frames(session, 0, 0, 6);
+    expect_frames(session, 1, 6, 2);
+
+    /* 12 frames written for the timeline, 16 to the input; 4 still queued. */
+    usleep(50000);
+    assert(ap2_session_replace(session, 2 * FRAME, 16 * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 2, 10, 3);
+    expect_frames(session, 1, 8, 2);
+    expect_frames(session, 2, 10, 3);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* The command can overtake the audio it is about: what was written before it
+ * and is still on its way in is cut as it arrives, also when the cut lies in
+ * audio that has not arrived yet. */
+static void test_replace_covers_audio_still_on_its_way_in(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    feed_frames(write_fd, 0, 0, 4);
+    usleep(50000);
+    /* 10 frames written, 4 of them arrived; the cut at frame 2 is queued. */
+    assert(ap2_session_replace(session, 8 * FRAME, 10 * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 0, 4, 6);
+    feed_frames(write_fd, 1, 2, 10);
+    expect_frames(session, 0, 0, 2);
+    expect_frames(session, 1, 2, 10);
+
+    /* 20 more written, none arrived; the cut at frame 27 has not arrived. */
+    assert(ap2_session_replace(session, 5 * FRAME, 40 * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 1, 12, 20);
+    feed_frames(write_fd, 2, 27, 3);
+    expect_frames(session, 1, 12, 15);
+    expect_frames(session, 2, 27, 3);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* The audio can overtake the command: what was written after it and is queued
+ * already stays, and the tail is cut out in front of it. */
+static void test_replace_cuts_in_front_of_newer_audio(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    feed_frames(write_fd, 0, 0, 10);
+    feed_frames(write_fd, 1, 6, 5);
+    usleep(50000);
+    assert(ap2_session_replace(session, 4 * FRAME, 10 * FRAME, &late, NULL));
+    assert(late == 0);
+
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    expect_frames(session, 0, 0, 6);
+    expect_frames(session, 1, 6, 5);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* A cut inside audio that was read for sending already starts at the first
+ * frame that was not: the late part is reported, and as much is discarded
+ * from the head of the audio that follows, wherever that audio is. */
+static void test_replace_inside_sent_audio_starts_late(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 0;
+
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    feed_frames(write_fd, 0, 0, 10);
+    expect_frames(session, 0, 0, 8);
+    /* Cut at frame 4, with frames 0-7 gone: only 8 and 9 can be taken back. */
+    assert(ap2_session_replace(session, 6 * FRAME, 10 * FRAME, &late, NULL));
+    assert(late == 4 * FRAME);
+    feed_frames(write_fd, 1, 4, 3);
+    usleep(50000);
+
+    /* 3 frames of the replacement were written, all of them part of what is
+     * discarded; the next cut, at frame 5, is as late as the first one. */
+    assert(ap2_session_replace(session, 2 * FRAME, 13 * FRAME, &late, NULL));
+    assert(late == 3 * FRAME);
+    feed_frames(write_fd, 2, 5, 6);
+    expect_frames(session, 2, 8, 3);
+
+    /* The late part of a cut is taken from newer audio that is queued too. */
+    feed_frames(write_fd, 2, 11, 4);
+    feed_frames(write_fd, 3, 9, 8);
+    expect_frames(session, 2, 11, 2);
+    usleep(50000);
+    assert(ap2_session_replace(session, 6 * FRAME, 23 * FRAME, &late, NULL));
+    assert(late == 4 * FRAME);
+    expect_frames(session, 3, 13, 4);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* A replacement that cannot be made leaves the stream as it was. */
+static void test_replace_refused_changes_nothing(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+    const char *error = NULL;
+
+    feed_frames(write_fd, 0, 0, 10);
+    usleep(50000);
+    /* No tail, a tail longer than what was written, counts off the frames. */
+    assert(!ap2_session_replace(session, 0, 10 * FRAME, &late, &error));
+    assert(!ap2_session_replace(session, 11 * FRAME, 10 * FRAME, &late, &error));
+    assert(!ap2_session_replace(session, FRAME + 1, 10 * FRAME, &late, &error));
+    assert(!ap2_session_replace(session, FRAME, 10 * FRAME + 2, &late, &error));
+    assert(strstr(error, "whole frames"));
+    /* More on its way in than a pipe and a write buffer can hold. */
+    assert(!ap2_session_replace(session, FRAME, 1u << 24, &late, &error));
+    assert(strstr(error, "on its way in"));
+
+    /* Each pending replacement whose cut has not arrived needs a slot. */
+    for (unsigned i = 1; i <= 4; i++)
+        assert(ap2_session_replace(session, FRAME, (10 + i * 10) * FRAME, &late,
+                                   NULL));
+    assert(!ap2_session_replace(session, FRAME, 60 * FRAME, &late, &error));
+    assert(strstr(error, "pending"));
+    assert(late == 0);
+    /* An earlier cut swallows the pending ones and frees their slots: 56
+     * frames are written for the timeline, and the cut is at frame 10. */
+    assert(ap2_session_replace(session, 46 * FRAME, 60 * FRAME, &late, NULL));
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    feed_frames(write_fd, 0, 10, 50);
+    feed_frames(write_fd, 1, 10, 4);
+    expect_frames(session, 0, 0, 10);
+    expect_frames(session, 1, 10, 2);
+
+    /* The command arrives after audio written behind it was read for sending:
+     * 60 frames were written when it was sent, and two of the next four are
+     * gone. */
+    usleep(50000);
+    assert(!ap2_session_replace(session, 60 * FRAME, 60 * FRAME, &late, &error));
+    assert(strstr(error, "sent already"));
+    expect_frames(session, 1, 12, 2);
+
+    /* Nothing can follow a closed input. */
+    feed_frames(write_fd, 1, 14, 2);
+    assert(close(write_fd) == 0);
+    usleep(100000);
+    assert(!ap2_session_replace(session, FRAME, 66 * FRAME, &late, &error));
+    assert(strstr(error, "closed"));
+    expect_frames(session, 1, 14, 2);
+
+    ap2_session_end(session);
+    assert(!ap2_session_replace(session, FRAME, 66 * FRAME, &late, &error));
+    assert(strstr(error, "no live session"));
+    assert(!ap2_session_replace(NULL, FRAME, 66 * FRAME, &late, &error));
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+}
+
+/* A flush drops a replacement that was still pending, and the input count
+ * runs on across it; a parked stream can have its queue replaced too. */
+static void test_replace_around_flush_and_standby(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    feed_frames(write_fd, 0, 0, 10);
+    /* Pending: the cut lies in audio that will never arrive. */
+    assert(ap2_session_replace(session, 4 * FRAME, 30 * FRAME, &late, NULL));
+    assert(ap2_session_flush(session));
+
+    /* Counted from the start of the process: 10 flushed, 10 new. */
+    feed_frames(write_fd, 1, 0, 10);
+    usleep(50000);
+    assert(ap2_session_replace(session, 2 * FRAME, 20 * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 2, 8, 4);
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    expect_frames(session, 1, 0, 6);
+
+    assert(ap2_session_standby(session));
+    usleep(50000);
+    assert(ap2_session_replace(session, 4 * FRAME, 24 * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 3, 8, 2);
+    assert(ap2_session_start(session, 1700000001000ULL, NULL) == AP2_COMMIT_OK);
+    expect_frames(session, 1, 6, 2);
+    expect_frames(session, 3, 8, 2);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* Write version 0 until the ring is full and the pipe behind it too, as a
+ * writer with more audio than the ring holds does. Returns the frames written. */
+static uint32_t fill_ring_and_pipe(int write_fd)
+{
+    enum { CHUNK = 4096 };   /* frames per write */
+    static uint8_t chunk[CHUNK * FRAME];
+    int flags = fcntl(write_fd, F_GETFL);
+    assert(fcntl(write_fd, F_SETFL, flags | O_NONBLOCK) == 0);
+    uint32_t written = 0;
+    for (int quiet = 0; quiet < 10;) {
+        for (uint32_t i = 0; i < CHUNK; i++)
+            put_frame(chunk + i * FRAME, 0, written + i);
+        ssize_t n = write(write_fd, chunk, sizeof(chunk));
+        if (n <= 0) {
+            quiet++;
+            usleep(10000);
+            continue;
+        }
+        /* Keep the count on a frame: finish a frame the pipe cut short. */
+        while (n % FRAME) {
+            ssize_t more = write(write_fd, chunk + n, FRAME - (size_t)n % FRAME);
+            if (more > 0) n += more;
+            else usleep(1000);
+        }
+        written += (uint32_t)n / FRAME;
+        quiet = 0;
+    }
+    assert(written > (1u << 20) / FRAME);   /* the ring is full, more waits */
+    assert(fcntl(write_fd, F_SETFL, flags) == 0);
+    return written;
+}
+
+/* A replacement with the ring full finds its tail partly queued and partly on
+ * its way in, and the ring takes the audio that follows once the tail is gone. */
+static void test_replace_with_a_full_ring(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    uint32_t written = fill_ring_and_pipe(write_fd);
+    /* Cut 1000 frames into the ring: everything behind it goes. */
+    uint32_t cut = 1000;
+    assert(ap2_session_replace(session, (uint64_t)(written - cut) * FRAME,
+                               (uint64_t)written * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 1, cut, 500);
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    expect_frames(session, 0, 0, cut);
+    expect_frames(session, 1, cut, 500);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* A flush with the ring full discards what the reader could not queue as
+ * well, and that still counts as input: the replacement after it takes back
+ * exactly its tail. */
+static void test_replace_after_a_flush_of_a_full_ring(void)
+{
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    uint64_t late = 99;
+
+    uint32_t written = fill_ring_and_pipe(write_fd);
+    assert(ap2_session_flush(session));
+    feed_frames(write_fd, 1, 0, 10);
+    usleep(50000);
+    assert(ap2_session_replace(session, 2 * FRAME,
+                               (uint64_t)(written + 10) * FRAME, &late, NULL));
+    assert(late == 0);
+    feed_frames(write_fd, 2, 8, 4);
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    expect_frames(session, 1, 0, 8);
+    expect_frames(session, 2, 8, 4);
+    expect_nothing_queued(session);
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+/* Random writes, partial deliveries, reads and replacements against the one
+ * rule that matters: every frame that comes out is on its own timeline
+ * position, in the newest version written for it by a replacement that was
+ * made before the frame was read. Commands reach the session after a random
+ * delay, but before audio written behind them is read, as the contract asks. */
+static uint32_t random_state;
+
+static uint32_t random_below(uint32_t limit)
+{
+    random_state = random_state * 1664525u + 1013904223u;
+    return (random_state >> 8) % limit;
+}
+
+typedef struct {
+    uint64_t tail_bytes, written_bytes;
+} sent_replace_t;
+
+/* What the caller wrote that has not reached the pipe yet. */
+typedef struct {
+    uint8_t data[1 << 18];
+    size_t len;
+} outbox_t;
+
+static void deliver(outbox_t *outbox, int write_fd, size_t want)
+{
+    if (want > outbox->len) want = outbox->len;
+    ssize_t n = want ? write(write_fd, outbox->data, want) : 0;
+    if (n <= 0) return;
+    memmove(outbox->data, outbox->data + n, outbox->len - (size_t)n);
+    outbox->len -= (size_t)n;
+}
+
+/* Make a replacement that was sent earlier. One that finds every slot taken
+ * goes through once the audio the pending ones wait for has arrived. */
+static void make_replacement(struct ap2_session_s *session,
+                             const sent_replace_t *command, outbox_t *outbox,
+                             int write_fd)
+{
+    uint64_t late = 0;
+    const char *error = NULL;
+    uint64_t deadline = ap2_io_monotonic_ms() + 2000;
+    while (!ap2_session_replace(session, command->tail_bytes,
+                                command->written_bytes, &late, &error)) {
+        assert(strstr(error, "pending"));
+        assert(ap2_io_monotonic_ms() < deadline);
+        deliver(outbox, write_fd, outbox->len);
+        usleep(1000);
+    }
+}
+
+/* What came out of the session so far, and the replacements made by then. */
+typedef struct {
+    uint32_t frames;
+    unsigned version;
+    unsigned made_commands;
+    uint32_t cuts[256];   /* cut position of each version */
+} readout_t;
+
+/* Read one frame and hold it against the timeline; false when none is queued. */
+static bool read_timeline_frame(struct ap2_session_s *session,
+                                readout_t *readout, int timeout_ms)
+{
+    uint8_t frame[FRAME];
+    if (ap2_session_read(session, frame, FRAME, timeout_ms) != (int)FRAME)
+        return false;
+    uint32_t word = 0;
+    for (unsigned i = 0; i < FRAME; i++) word |= (uint32_t)frame[i] << (8 * i);
+    unsigned version = word >> 24;
+    assert((word & 0xFFFFFF) == readout->frames);
+    assert(version >= readout->version);
+    for (unsigned v = version + 1; v <= readout->made_commands; v++)
+        assert(readout->cuts[v] > readout->frames);
+    readout->version = version;
+    readout->frames++;
+    return true;
+}
+
+static void run_random_replacements(uint32_t seed)
+{
+    enum { STEPS = 300 };
+    test_state_t state;
+    int write_fd;
+    struct ap2_session_s *session = create_frame_session(&state, &write_fd);
+    assert(fcntl(write_fd, F_SETFL, O_NONBLOCK) == 0);
+    assert(ap2_session_start(session, 1700000000000ULL, NULL) == AP2_COMMIT_OK);
+    random_state = seed;
+
+    static outbox_t outbox;
+    static sent_replace_t commands[256];
+    readout_t readout = {0};
+    outbox.len = 0;
+    unsigned version = 0;               /* also the number of commands sent */
+    uint32_t cursor = 0;                /* next timeline position to write */
+    uint64_t written = 0;               /* bytes handed to the input in total */
+
+    for (int step = 0; step <= STEPS; step++) {
+        uint32_t op = random_below(100);
+        if (op < 40 || step == STEPS) {
+            /* The last write reaches past what a late cut left behind, so the
+             * end of the timeline is the end of what comes out. */
+            uint32_t count = step < STEPS ? 1 + random_below(48)
+                             : 32 + (readout.frames > cursor
+                                         ? readout.frames - cursor : 0);
+            assert(outbox.len + count * FRAME <= sizeof(outbox.data));
+            for (uint32_t i = 0; i < count; i++)
+                put_frame(outbox.data + outbox.len + i * FRAME, version,
+                          cursor + i);
+            outbox.len += count * FRAME;
+            cursor += count;
+            written += count * FRAME;
+        } else if (op < 60) {
+            /* Part of what was written reaches the pipe. */
+            deliver(&outbox, write_fd, random_below(256));
+        } else if (op < 85) {
+            /* Commands sent so far arrive before the audio behind them is read. */
+            for (; readout.made_commands < version; readout.made_commands++)
+                make_replacement(session, &commands[readout.made_commands],
+                                 &outbox, write_fd);
+            for (uint32_t count = 1 + random_below(24); count; count--)
+                if (!read_timeline_frame(session, &readout, 0)) break;
+        } else if (op < 93 && version < 255 && cursor) {
+            /* Mostly a cut in audio still queued, sometimes far back. */
+            uint32_t back = 1 + random_below(random_below(8) ? 96 : 600);
+            if (back > cursor) back = cursor;
+            cursor -= back;
+            commands[version] = (sent_replace_t){(uint64_t)back * FRAME, written};
+            readout.cuts[++version] = cursor;
+        } else if (readout.made_commands < version) {
+            make_replacement(session, &commands[readout.made_commands++],
+                             &outbox, write_fd);
+        }
+    }
+
+    /* Everything written for the timeline comes out, nothing after it. */
+    while (outbox.len) {
+        deliver(&outbox, write_fd, outbox.len);
+        usleep(200);
+    }
+    for (; readout.made_commands < version; readout.made_commands++)
+        make_replacement(session, &commands[readout.made_commands], &outbox,
+                         write_fd);
+    while (readout.frames < cursor)
+        assert(read_timeline_frame(session, &readout, 2000));
+    assert(!read_timeline_frame(session, &readout, 20));
+
+    ap2_session_destroy(session);
+    status_state = NULL;
+    assert(close(write_fd) == 0);
+}
+
+static void test_replace_keeps_the_timeline_under_random_use(void)
+{
+    for (uint32_t seed = 1; seed <= 100; seed++) run_random_replacements(seed);
+}
+
 static uint64_t warm_head_fixed(void *transport)
 {
     (void)transport;
@@ -660,7 +1187,7 @@ static void test_flush_ack_carries_warm_head(void)
     int input[2];
     assert(pipe(input) == 0);
     struct ap2_session_s *session =
-        ap2_session_create(&ops, 1000, 1, 0, input[0]);
+        ap2_session_create(&ops, 1000, 1, 1, 0, input[0]);
     assert(session);
     assert(close(input[0]) == 0);
 
@@ -689,6 +1216,15 @@ int main(void)
     test_idle_timeout_ends_an_abandoned_post_eof_session();
     test_start_after_eof_reopens_the_idle_window();
     test_destroy_is_prompt_with_open_writer();
+    test_replace_takes_back_the_queued_tail();
+    test_replace_covers_audio_still_on_its_way_in();
+    test_replace_cuts_in_front_of_newer_audio();
+    test_replace_inside_sent_audio_starts_late();
+    test_replace_refused_changes_nothing();
+    test_replace_around_flush_and_standby();
+    test_replace_with_a_full_ring();
+    test_replace_after_a_flush_of_a_full_ring();
+    test_replace_keeps_the_timeline_under_random_use();
     puts("AP2 session flush-and-refill tests passed");
     return 0;
 }

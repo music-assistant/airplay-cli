@@ -290,6 +290,20 @@ stdin, the single persistent audio input for the whole process lifetime.
   The RAOP paths flush the receiver for real (RTSP FLUSH), go quiet until the
   next `START`, and ack without the field — as does a flush that arrives before
   the first `START`, when there is no head yet.
+- `REPLACE_TAIL_BYTES=<n>`, `REPLACE_WRITTEN_BYTES=<n>` then `ACTION=REPLACE` —
+  take back audio that was written to stdin ahead of time and not sent to the
+  receiver yet, so that what is written next plays in its place (an
+  announcement mixed into the music, other tracks coming up). The tail is
+  counted back from the end of what was written; the second count is every
+  byte written to stdin since the process started, which lets the binary tell
+  the audio before the command from the audio after it, whichever it reads
+  first. Both are whole frames. Nothing is sent to the receiver and the
+  timeline stays where it is, on every route. Answered
+  `[STATUS] replaced requested_bytes=<n> late_bytes=<n> head_unix_ms=<ms>`:
+  `late_bytes` is the part of the tail that had been sent already and played as
+  it was, `head_unix_ms` the audible instant of the first frame that had not.
+  Keep writing after the command, there is no need to wait for the answer.
+  `DESIGN.md` §6b has the full contract.
 - Session lifecycle: `ACTION=STANDBY` (silence the receiver, keep the connection
   warm), `ACTION=DISCONNECT` (end the session).
 - `STANDBY_TIMEOUT_MS=<ms>` — how long an `ACTION=STANDBY` park may last before
