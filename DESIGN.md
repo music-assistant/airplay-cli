@@ -213,6 +213,7 @@ on stderr that Music Assistant parses:
 | `pause_failed` | `ACTION=PAUSE` was rejected by the transport; `[STATUS] paused` still follows, because sends stop regardless |
 | `stop_failed` | `ACTION=STOP` found no client to stop; `[STATUS] stopped` still follows, because the caller treats STOP as terminal |
 | `announce_failed` | `ACTION=ANNOUNCE` armed nothing (no playing session, or an unusable clip file), so no announce status lines follow (§6a) |
+| `replace_failed` | `ACTION=REPLACE` changed nothing, so no `[STATUS] replaced` follows and the audio written after it plays behind the audio it was meant to replace (§6b) |
 
 The connect/auth slugs are terminal — the process exits. The command slugs are
 not: the connection survives and the caller decides whether to retry or fall
@@ -649,6 +650,116 @@ for a clip left armed by a caller restart. Arming requires an anchored,
 playing session and a readable, non-empty clip file; anything else is one
 non-terminal `announce_failed` error (§3a) and the caller falls back to its
 generic interrupt-and-restore flow.
+
+## 6b. Replacing audio that was written ahead (REPLACE)
+
+A caller that writes its audio seconds ahead of the audible position can take
+back the part of it that was not sent to the receiver yet and write other
+audio in its place: an announcement mixed into the music, or other tracks
+coming up. Music Assistant's Sendspin bridge does, because a Sendspin group
+replaces audio it already sent from a timestamp on and every member has to
+take that.
+
+```
+REPLACE_TAIL_BYTES=<n>      # audio to take back, counted back from the end of what was written
+REPLACE_WRITTEN_BYTES=<n>   # all bytes written to stdin since the process started, that tail included
+ACTION=REPLACE
+```
+
+**Contract.** Both counts are whole frames. The first byte written to stdin
+after the command is the first byte of the replaced span, and plays where the
+first byte of the tail would have played. Only the input queue is touched:
+nothing is sent to the receiver, the timeline is not re-anchored, and every
+route (legacy RAOP, RAOP-compatible AirPlay 2, native realtime and buffered)
+behaves the same.
+
+**Ordering.** The command pipe and stdin are separate, so the binary can see
+the command before or after the audio around it. The total settles it: the
+session engine counts every byte it takes off stdin, also the ones a `FLUSH`
+drains, so `REPLACE_WRITTEN_BYTES` tells which bytes were written before the
+command. Bytes of the tail that are still on their way in (in the pipe, in the
+caller's write buffer) are discarded as they arrive. Audio written after the
+command that was read already stays, and the tail is cut out in front of it.
+The caller therefore neither holds its writes back nor waits for the answer.
+The command does have to be handled before any audio written after it is
+taken off the queue for sending: seconds for a caller that writes seconds
+ahead, about one packet when the queue is nearly empty.
+A replacement keeps one of four slots until everything it discards has
+arrived. A later one that starts at or before it takes its place; one that
+starts behind it needs a slot of its own.
+
+**A cut that comes late.** Audio that was read from the queue for sending
+cannot be taken back. How far ahead of the audible position that is depends on
+the route:
+
+| Route | Sent ahead of the audible position |
+|---|---|
+| Legacy RAOP, RAOP-compatible AirPlay 2 | the lead plus the 250 ms libraop adds to it: 2250 ms by default |
+| Native realtime | the pacing depth: 600 ms, or `--latency`, capped by a reported window (§6) |
+| Native buffered | the pacing window: the reported window less 250 ms, 1750 ms when none is reported, or a deeper `--latency` (§9) |
+
+A tail that reaches into it is replaced from the first frame that was not sent
+yet. The late part plays as it was written, and the binary discards the same
+amount from the head of the audio that follows, so that audio keeps its place
+on the timeline.
+
+**Answer.** Exactly one per `ACTION=REPLACE`:
+
+```
+[STATUS] replaced requested_bytes=<n> late_bytes=<n> [head_unix_ms=<ms>]
+```
+
+`late_bytes` is how far behind the start of the tail the replacement starts
+(0 when all of the tail was replaced), which is how much is discarded from the
+head of the audio written next. It is the part of the tail that had been sent
+already, plus what an earlier late replacement still had to discard when the
+caller replaces again before it wrote that much.
+
+`head_unix_ms` is optional: it is left out while the stream is not playing and
+on RAOP until a chunk went out after a re-anchor. It is the audible instant of
+the first frame that was not sent yet, the earliest point a replacement can
+start at. It is read after the cut was made, so it can be up to one chunk later
+than the point the replacement really starts at: an upper bound, the safe side
+for a caller that aims its next cut by it.
+
+A corrected join (§6) that still has content to cut, in the first second of a
+native join on a cold clock, takes it off the start of a replacement aimed
+before the head as well. `late_bytes` leaves that out; `head_unix_ms` is the
+corrected head already.
+
+The command is refused with one non-terminal `replace_failed` error (§3a) and
+changes nothing when there is no live session, the input is closed, the counts
+are not a tail of whole frames, more is said to be on its way in than the
+input queue holds, audio written after the command was taken off the queue
+before the command was handled, or all slots are taken.
+
+**What it leaves alone.** An announcement clip (§6a) is mixed at the send
+point on the audible timeline, so it plays on over whatever audio comes out of
+the queue. A paused or parked stream, and one that has not started yet, can
+have its queue replaced; nothing moves. A `FLUSH` empties the queue and drops
+a replacement that was still pending. Silence the caller wrote is cut like any
+other audio; the silence the binary sends by itself (§10) never comes from the
+queue. After the input closed nothing can follow the tail, so the command is
+refused.
+
+**What the caller does.**
+
+1. Count the bytes it hands to stdin, from the start of the process and never
+   reset, and keep its own write position on its timeline.
+2. To replace its audio from a point before that write position: drop what it
+   has not written yet from that point on, send the command with the distance
+   from the point to the write position as the tail and the byte count, and
+   move its write position back to the point, all before it writes again.
+3. Keep writing. It does not wait for the answer.
+4. Treat `replace_failed`, or no answer within a couple of seconds (a binary
+   without the command ignores it silently), as audio that now plays late by
+   the tail, and re-anchor the stream with a `FLUSH` and a `START`.
+5. Aim replacements beyond the delivery head: the audible position plus the
+   depth of the route in the table above (`warm_lead_ms` on the
+   `[STATUS] latency` line for native realtime) and a margin for the command's
+   own travel. The head on the answer lets a caller check its aim.
+6. Give every process its own command, with its own two counts, when one
+   speaker set is fed by several.
 
 ## 7. Audio wire formats
 
@@ -1330,6 +1441,7 @@ verbosity, never its stream.
 | `[STATUS] mrp artwork=` | stderr | every artwork attempt (§8) |
 | `[STATUS] announce_started at_unix_ms= duration_ms=` | stderr | once per armed clip: its first sample was committed, at the reported audible instant (§6a) |
 | `[STATUS] announce_done` (optional `cancelled=1`) | stderr | the clip and its tail ramp finished — or were cancelled (§6a) |
+| `[STATUS] replaced requested_bytes= late_bytes=` (optional `head_unix_ms=`) | stderr | one per accepted `ACTION=REPLACE` (§6b) |
 | `[STATUS] eof` | stderr | the stdin input ended |
 | `[STATUS] standby_timeout ms=` | stderr | one per accepted `STANDBY_TIMEOUT_MS`, carrying the bound in effect |
 | `[STATUS] idle_timeout` | stderr | the orphan timer or a park's own bound fired; the process then exits 0 |
