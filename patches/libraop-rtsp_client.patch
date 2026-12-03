@@ -19,8 +19,12 @@ ended the session itself (another sender took over), and on macOS after our
 own TEARDOWN, where a connection the receiver closed first cannot be shut
 down.
 
+A metadata block is sized from its items. A long text, such as a track
+description sent as the album, otherwise overflows its fixed 1024-byte
+buffer and corrupts the heap.
+
 diff --git a/src/rtsp_client.c b/src/rtsp_client.c
-index d71fa13..52832ca 100644
+index d71fa13..d76a96f 100644
 --- a/src/rtsp_client.c
 +++ b/src/rtsp_client.c
 @@ -48,16 +48,32 @@ typedef struct rtspcl_s {
@@ -86,7 +90,40 @@ index d71fa13..52832ca 100644
  	free(p);
  
  	return rc;
-@@ -560,7 +582,7 @@ bool rtspcl_teardown(struct rtspcl_s *p) {
+@@ -317,8 +339,22 @@ bool rtspcl_set_daap(struct rtspcl_s *p, uint32_t timestamp, int count, va_list
+ 	key_data_t hds[2];
+ 	char rtptime[20];
+ 	char* q, * str;
++	size_t len = 8 + 9;	// "mlit" header and "mikd" item
++	va_list items;
++
++	// a text can be any length, so size the block from the items
++	va_copy(items, args);
++	for (int i = 0; i < count; i++) {
++		(void) va_arg(items, char*);
++		len += 4;
++		switch((char) va_arg(items, int)) {
++			case 's': len += 4 + strlen(va_arg(items, char*)); break;
++			case 'i': (void) va_arg(items, int); len += 6; break;
++		}
++	}
++	va_end(items);
+ 
+-	str = q = malloc(1024);
++	str = q = malloc(len);
+ 	if (!str) return false;
+ 
+ 	sprintf(rtptime, "rtptime=%u", timestamp);
+@@ -333,7 +369,7 @@ bool rtspcl_set_daap(struct rtspcl_s *p, uint32_t timestamp, int count, va_list
+ 	for (int i = 0; i < 3; i++) { *q++ = 0; } *q++ = 1;
+ 	*q++ = 2;
+ 
+-	while (count-- && (q-str) < 1024) {
++	while (count--) {
+ 		char *fmt, type;
+ 		uint32_t size;
+ 
+@@ -560,7 +596,7 @@ bool rtspcl_teardown(struct rtspcl_s *p) {
   * send RTSP request, and get responce if it's needed
   * if this gets a success, *kd is allocated or reallocated (if *kd is not NULL)
   */
@@ -95,7 +132,7 @@ index d71fa13..52832ca 100644
  				char *content, int length, int get_response, key_data_t *hds,
  				key_data_t *rkd, char **resp_content, int *resp_len, char* url) {
  	char *req;
-@@ -576,6 +598,9 @@ static bool exec_request(struct rtspcl_s *rtspcld, char *cmd, char *content_type
+@@ -576,6 +612,9 @@ static bool exec_request(struct rtspcl_s *rtspcld, char *cmd, char *content_type
  	i = poll(&pfds, 1, 0);
  	if (i == -1 || (pfds.revents & POLLERR) || (pfds.revents & POLLHUP)) return false;
  

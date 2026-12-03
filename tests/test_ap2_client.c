@@ -3269,6 +3269,70 @@ static void test_raopcl_metadata_before_first_frame_on_stream_timeline(void)
     puts("raopcl metadata before first frame timeline tests passed");
 }
 
+/* Length of the DMAP item whose 4-byte tag starts at item. */
+static uint32_t dmap_item_len(const uint8_t *item)
+{
+    uint32_t len;
+    memcpy(&len, item + 4, sizeof(len));
+    return ntohl(len);
+}
+
+/* libraop sizes a DMAP metadata block from its items
+ * (patches/libraop-rtsp_client.patch), so a text of several KB, such as a
+ * track description sent as the album, goes out whole. */
+static void test_raopcl_long_metadata_text(void)
+{
+    char album[3000];
+    memset(album, 'a', sizeof(album) - 1);
+    album[sizeof(album) - 1] = '\0';
+    const uint32_t album_len = (uint32_t)strlen(album);
+
+    uint16_t port = 0;
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = listen_loopback(&port);
+    /* ANNOUNCE, SETUP, RECORD, SET_PARAMETER, FLUSH, TEARDOWN */
+    peer->expected_requests = 6;
+    peer->setup_headers = "Transport: RTP/AVP/UDP;unicast;mode=record;"
+                          "server_port=6000;control_port=6001;"
+                          "timing_port=6002\r\nSession: 1\r\n";
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_accepting_command_peer,
+                          peer) == 0);
+
+    struct in_addr any = {.s_addr = htonl(INADDR_ANY)};
+    struct in_addr loopback = {.s_addr = htonl(INADDR_LOOPBACK)};
+    struct raopcl_s *raopcl = raopcl_create(
+        any, 0, 0, "0011223344556677", "1", RAOP_ALAC_RAW, 352, 88200,
+        RAOP_CLEAR, false, "", NULL, "0,1", "0,1,2", NULL, 44100, 16, 2, -144.0f);
+    assert(raopcl);
+    assert(raop_rtsp_claim());
+    assert(raopcl_connect(raopcl, loopback, port, false));
+    assert(raopcl_set_daap(raopcl, 4, "minm", 's', "Title", "asar", 's',
+                           "Artist", "asal", 's', album, "astn", 'i', 1));
+    assert(raopcl_destroy(raopcl));
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    assert(peer->request_count == 6);
+
+    /* mlit, holding the mikd, minm, asar, asal and astn items */
+    const command_peer_request_t *req = &peer->requests[3];
+    assert(strcmp(req->method, "SET_PARAMETER") == 0);
+    const uint32_t mlit_len = 9 + (8 + 5) + (8 + 6) + (8 + album_len) + 10;
+    assert(req->body_len == (int)(8 + mlit_len));
+    assert(memcmp(req->body, "mlit", 4) == 0);
+    assert(dmap_item_len(req->body) == mlit_len);
+    const uint8_t *asal = req->body + 8 + 9 + (8 + 5) + (8 + 6);
+    assert(memcmp(asal, "asal", 4) == 0);
+    assert(dmap_item_len(asal) == album_len);
+    assert(memcmp(asal + 8, album, album_len) == 0);
+    assert(memcmp(asal + 8 + album_len, "astn", 4) == 0);
+
+    assert(close(peer->fd) == 0);
+    free(peer);
+    puts("raopcl long metadata text tests passed");
+}
+
 #define RAOP_PAIRING_SECRET \
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 #define RAOP_AGENT_ITUNES "iTunes/7.6.2 (Windows; N;)"
@@ -4685,6 +4749,7 @@ int main(int argc, char **argv)
     test_metadata_before_start_on_stream_timeline();
     test_native_volume();
     test_raopcl_metadata_before_first_frame_on_stream_timeline();
+    test_raopcl_long_metadata_text();
     test_raopcl_connect_failure_teardown();
     test_raopcl_user_agent();
     test_rtspcl_connect_refused();
