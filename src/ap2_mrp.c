@@ -134,6 +134,7 @@ enum mrp_ext_field {
 #define MRP_CMD_PLAY               1
 #define MRP_CMD_PAUSE              2
 #define MRP_CMD_TOGGLE_PLAY_PAUSE  3
+#define MRP_CMD_STOP               4
 #define MRP_CMD_NEXT_TRACK         5
 #define MRP_CMD_PREVIOUS_TRACK     6
 
@@ -160,6 +161,7 @@ struct ap2_mrp_ctx {
     char device_uuid[37];     /* stable UUID derived from dacp_id */
     ap2_remote_command_cb_t remote_command_cb;
     void *remote_command_userdata;
+    ap2_remote_controls_t controls;   /* transport commands advertised */
 
     /* Channel crypto. The event and DataStream keys derive from the pairing
      * secret of the RTSP session they belong to: 32 bytes after pair-verify,
@@ -643,16 +645,24 @@ static bool build_content_item_metadata(struct ap2_mrp_ctx *m, mbuf *meta)
  * repeated CommandInfo; CommandInfo.proto: command = field 1, enabled = field
  * 2). Advertises the transport controls we accept, so the receiver treats us as
  * a controllable now-playing client. */
-static bool build_supported_commands(mbuf *sc)
+static bool build_supported_commands(ap2_remote_controls_t controls, mbuf *sc)
 {
-    static const uint32_t cmds[] = {
-        MRP_CMD_PLAY, MRP_CMD_PAUSE, MRP_CMD_TOGGLE_PLAY_PAUSE,
-        MRP_CMD_NEXT_TRACK, MRP_CMD_PREVIOUS_TRACK,
+    static const struct {
+        uint32_t command;
+        ap2_remote_command_t control;
+    } cmds[] = {
+        { MRP_CMD_PLAY, AP2_REMOTE_COMMAND_PLAY },
+        { MRP_CMD_PAUSE, AP2_REMOTE_COMMAND_PAUSE },
+        { MRP_CMD_TOGGLE_PLAY_PAUSE, AP2_REMOTE_COMMAND_PAUSE },
+        { MRP_CMD_STOP, AP2_REMOTE_COMMAND_STOP },
+        { MRP_CMD_NEXT_TRACK, AP2_REMOTE_COMMAND_NEXT },
+        { MRP_CMD_PREVIOUS_TRACK, AP2_REMOTE_COMMAND_PREVIOUS },
     };
     bool ok = true;
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+        if (!(controls & AP2_REMOTE_CONTROL(cmds[i].control))) continue;
         mbuf ci = {0};
-        ok &= pb_put_varint_field(&ci, 1, cmds[i]);   /* command (enum) */
+        ok &= pb_put_varint_field(&ci, 1, cmds[i].command); /* command (enum) */
         ok &= pb_put_bool_field(&ci, 2, true);        /* enabled */
         ok = ok && pb_put_msg_field(sc, 1, &ci);      /* repeated supportedCommands */
         mbuf_free(&ci);
@@ -696,7 +706,7 @@ static bool build_set_state(struct ap2_mrp_ctx *m, bool include_artwork,
 
     /* SetStateMessage { nowPlayingInfo=1, supportedCommands=2, playbackQueue=3,
      * displayName=5, playbackState=6, playbackStateTimestamp=11 } */
-    ok = ok && build_supported_commands(&sc);
+    ok = ok && build_supported_commands(m->controls, &sc);
     ok = ok && pb_put_msg_field(&inner, 1, &npi);
     ok = ok && pb_put_msg_field(&inner, 2, &sc);                      /* supportedCommands */
     ok = ok && pb_put_msg_field(&inner, 3, &queue);
@@ -1129,6 +1139,12 @@ void ap2_mrp_set_remote_command_callback(
     m->remote_command_userdata = userdata;
 }
 
+void ap2_mrp_set_controls(struct ap2_mrp_ctx *m, ap2_remote_controls_t controls)
+{
+    if (!m) return;
+    m->controls = controls & AP2_REMOTE_CONTROLS_ALL;
+}
+
 static void mrp_emit_remote_command(
     struct ap2_mrp_ctx *m, ap2_remote_command_t command, int64_t value_ms)
 {
@@ -1203,6 +1219,8 @@ static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
         *command = AP2_REMOTE_COMMAND_PAUSE;
     else if (strcmp(value, "plps") == 0)
         *command = AP2_REMOTE_COMMAND_PLAY_PAUSE;
+    else if (strcmp(value, "stop") == 0)
+        *command = AP2_REMOTE_COMMAND_STOP;
     else if (strcmp(value, "nitm") == 0)
         *command = AP2_REMOTE_COMMAND_NEXT;
     else if (strcmp(value, "pitm") == 0)
@@ -1472,6 +1490,7 @@ struct ap2_mrp_ctx *ap2_mrp_create(const char *host, int port,
     m->session_uuid = mrp_strdup(session_uuid);
     m->group_uuid = mrp_strdup(group_uuid);
     mrp_identity_uuid(m->dacp_id, m->device_uuid);
+    m->controls = AP2_REMOTE_CONTROLS_DEFAULT;
     m->playback_state = AP2_MRP_PLAYBACK_PAUSED;
     m->elapsed_set_at = mrp_cf_now();
     m->state_generation = 1;
@@ -1962,6 +1981,12 @@ static bool mrp_build_nowplaying(struct ap2_mrp_ctx *m, bool include_artwork,
     if (m->duration_ms > 0)
         ap2_pl_dict_set(info, "kMRMediaRemoteNowPlayingInfoDuration",
                         ap2_pl_real((double)m->duration_ms / 1000.0));
+    else
+        /* An item without a duration (radio, a live input) is live: receivers
+         * show LIVE in place of the time bar, and a stop button (DESIGN.md
+         * §8). */
+        ap2_pl_dict_set(info, "kMRMediaRemoteNowPlayingInfoIsAlwaysLive",
+                        ap2_pl_bool(true));
     ap2_pl_dict_set(info, "kMRMediaRemoteNowPlayingInfoElapsedTime",
                     ap2_pl_real((double)m->elapsed_ms / 1000.0));
     ap2_pl_dict_set(info, "kMRMediaRemoteNowPlayingInfoPlaybackRate",
@@ -2126,44 +2151,57 @@ static ap2_pl_node *mrp_cmd_info_blob(int cmd, bool enabled, ap2_pl_node *option
 bool ap2_mrp_build_supportedcommands_command(struct ap2_mrp_ctx *m,
                                              uint8_t **out, int *out_len)
 {
-    (void)m;
-    if (!out || !out_len) return false;
-    /* Command list, options and MRMediaRemoteCommand numbering captured VERBATIM
-     * from a real iPhone sender (DESIGN.md §8), except for the scrubbing option
-     * of the seek command below. Order preserved. Note this
-     * is MRMediaRemoteCommand numbering (Play=0, Pause=1, ...), distinct from
-     * the pyatv protobuf Command enum used in the type-130 SET_STATE path. */
+    if (!m || !out || !out_len) return false;
+    /* Command list, options and MRMediaRemoteCommand numbering captured from a
+     * real iPhone sender (DESIGN.md §8), in its order, holding only the
+     * commands the caller acts on (its controls). Shuffle and repeat are left
+     * out, as nothing acts on them. Note this is MRMediaRemoteCommand
+     * numbering (Play=0, Pause=1, ...), distinct from the pyatv protobuf
+     * Command enum used in the type-130 SET_STATE path. */
+    ap2_remote_controls_t controls = m->controls;
     ap2_pl_node *arr = ap2_pl_array();
 
-    ap2_pl_node *o26 = ap2_pl_dict();
-    ap2_pl_dict_set(o26, "kMRMediaRemoteCommandInfoShuffleMode", ap2_pl_int(1));
-    ap2_pl_array_append(arr, mrp_cmd_info_blob(26, true, o26));
+    if (controls & AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SEEK)) {
+        /* Seek, controllable by scrubbing (false in the capture): without it
+         * an iPhone controlling the receiver lets its time bar be dragged but
+         * sends no command. */
+        ap2_pl_node *o24 = ap2_pl_dict();
+        ap2_pl_dict_set(o24, "kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey",
+                        ap2_pl_bool(true));
+        ap2_pl_dict_set(o24, "kMRMediaRemoteCommandInfoSupportsReferencePosition",
+                        ap2_pl_bool(false));
+        ap2_pl_array_append(arr, mrp_cmd_info_blob(24, true, o24));
 
-    ap2_pl_node *o25 = ap2_pl_dict();
-    ap2_pl_dict_set(o25, "kMRMediaRemoteCommandInfoRepeatMode", ap2_pl_int(1));
-    ap2_pl_array_append(arr, mrp_cmd_info_blob(25, true, o25));
+        /* The skips (disabled, as captured) and fast-forward/rewind move
+         * within the item as well, so they go with seek. */
+        ap2_pl_node *o18 = ap2_pl_dict();
+        ap2_pl_dict_set(o18, "kMRMediaRemoteCommandInfoPreferredIntervalsKey", ap2_pl_array());
+        ap2_pl_array_append(arr, mrp_cmd_info_blob(18, false, o18));
 
-    /* Seek, controllable by scrubbing (false in the capture): without it an
-     * iPhone controlling the receiver lets its time bar be dragged but sends
-     * no command. */
-    ap2_pl_node *o24 = ap2_pl_dict();
-    ap2_pl_dict_set(o24, "kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey",
-                    ap2_pl_bool(true));
-    ap2_pl_dict_set(o24, "kMRMediaRemoteCommandInfoSupportsReferencePosition",
-                    ap2_pl_bool(false));
-    ap2_pl_array_append(arr, mrp_cmd_info_blob(24, true, o24));
+        ap2_pl_node *o17 = ap2_pl_dict();
+        ap2_pl_dict_set(o17, "kMRMediaRemoteCommandInfoPreferredIntervalsKey", ap2_pl_array());
+        ap2_pl_array_append(arr, mrp_cmd_info_blob(17, false, o17));
 
-    ap2_pl_node *o18 = ap2_pl_dict();
-    ap2_pl_dict_set(o18, "kMRMediaRemoteCommandInfoPreferredIntervalsKey", ap2_pl_array());
-    ap2_pl_array_append(arr, mrp_cmd_info_blob(18, false, o18));
+        static const int scan[] = { 10, 11, 8, 9 };
+        for (size_t i = 0; i < sizeof(scan) / sizeof(scan[0]); i++)
+            ap2_pl_array_append(arr, mrp_cmd_info_blob(scan[i], true, NULL));
+    }
 
-    ap2_pl_node *o17 = ap2_pl_dict();
-    ap2_pl_dict_set(o17, "kMRMediaRemoteCommandInfoPreferredIntervalsKey", ap2_pl_array());
-    ap2_pl_array_append(arr, mrp_cmd_info_blob(17, false, o17));
-
-    static const int simple[] = { 10, 11, 8, 9, 5, 4, 3, 2, 1, 0 };
-    for (size_t i = 0; i < sizeof(simple) / sizeof(simple[0]); i++)
-        ap2_pl_array_append(arr, mrp_cmd_info_blob(simple[i], true, NULL));
+    static const struct {
+        int command;
+        ap2_remote_command_t control;
+    } transport[] = {
+        { 5, AP2_REMOTE_COMMAND_PREVIOUS },
+        { 4, AP2_REMOTE_COMMAND_NEXT },
+        { 3, AP2_REMOTE_COMMAND_STOP },
+        { 2, AP2_REMOTE_COMMAND_PAUSE },   /* toggle play/pause */
+        { 1, AP2_REMOTE_COMMAND_PAUSE },
+        { 0, AP2_REMOTE_COMMAND_PLAY },
+    };
+    for (size_t i = 0; i < sizeof(transport) / sizeof(transport[0]); i++)
+        if (controls & AP2_REMOTE_CONTROL(transport[i].control))
+            ap2_pl_array_append(arr, mrp_cmd_info_blob(transport[i].command,
+                                                       true, NULL));
 
     ap2_pl_node *params = ap2_pl_dict();
     ap2_pl_dict_set(params, "mrSupportedCommandsFromSender", arr);

@@ -886,7 +886,10 @@ Inner keys: `Title`, `Artist`, `Album`, `Duration`, `ElapsedTime`,
 **CFDate** — bplist date marker `0x33`), `MediaType`
 (`MRMediaRemoteMediaTypeMusic`), `UniqueIdentifier` (uint64, stable across a
 track's progress pushes), `ArtworkData` (JPEG bytes), `ArtworkMIMEType`,
-`ArtworkIdentifier`.
+`ArtworkIdentifier`. An item without a duration (radio, a live input) carries
+`IsAlwaysLive` true instead of `Duration`, the key an app's public live-stream
+flag (`MPNowPlayingInfoPropertyIsLiveStream`) becomes: an Apple TV then shows
+LIVE in place of the time bar, and a stop button (below).
 
 **Artwork evidence, probing, and per-push bytes.** AirPlaySender requests
 600x600 artwork from MediaRemote, and the captured iPhone command used a
@@ -1035,13 +1038,20 @@ Keep both JSON records with the corresponding
 **`updateMRSupportedCommands`** body:
 `{params:{mrSupportedCommandsFromSender:[<command-info>, ...]}}`, each element a
 serialized command-info bplist (`kCommandInfoCommandKey` / `EnabledKey` /
-`OptionsKey`, with shuffle/repeat mode and scrub options). **The command
+`OptionsKey`, with scrub and skip-interval options). **The command
 identifiers use MRMediaRemoteCommand numbering, which is not pyatv's `Command`
 enum** — the two enumerations disagree, so the wire values here
-(0,1,2,3,4,5,8,9,10,11,17,18,24,25,26) are Apple's, not pyatv's.
+(0,1,2,3,4,5,8,9,10,11,17,18,24) are Apple's, not pyatv's.
 
-The list is the one an iPhone sent while playing from the Spotify app, with one
-change: seek (24) is advertised with
+The list is the one an iPhone sent while playing from the Spotify app, holding
+only the caller's controls (`CONTROLS=`): play (0), pause with the play/pause
+toggle (1, 2), stop (3), next (4), previous (5), and seek (24) with the skips
+(17, 18) and fast-forward/rewind (8-11), which move within the item as well.
+Until the caller names its controls, all but stop are offered. Shuffle and
+repeat (26, 25) are left out, as nothing acts on them. The first list goes out
+with the first now-playing push; a later change of controls is posted on its
+own, as an iPhone also posts the list several times in one session. One more
+change from the capture: seek (24) is advertised with
 `kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey` true instead of false.
 With false, the time bar on an iPhone's Control Center card for an Apple TV
 (tvOS 27.2) can be dragged, but no command reaches the sender and the bar stops
@@ -1054,12 +1064,21 @@ The iPhone moves its bar to the target by itself and counts on from there, also
 when the caller does not follow the seek. An item without a `Duration` shows no
 time bar there, so it cannot be scrubbed.
 
-Skip forward and back (17, 18) are advertised as disabled, as captured. Siri on
-an Apple TV (tvOS 27.2) sends `skpf` and `skpb` all the same, with 15 seconds
-when no number is asked; a HomePod (audioOS 27.2) sent `skpf` as well. A hold
-of the right arrow on the Apple TV remote sends begin and end fast-forward
-(`bffd`, `plrs`; 8, 9); those are not reported, as the caller has no
-fast-forward.
+Skip forward and back (17, 18) are advertised as disabled, as captured, when
+seek is offered. Siri on an Apple TV (tvOS 27.2) sends `skpf` and `skpb` all
+the same, with 15 seconds when no number is asked; a HomePod (audioOS 27.2)
+sent `skpf` as well. A hold of the right arrow on the Apple TV remote sends
+begin and end fast-forward (`bffd`, `plrs`; 8, 9); those are not reported, as
+the caller has no fast-forward.
+
+What a receiver does with a shorter list (Apple TV, tvOS 27.2.1): its own Now
+Playing panel shows only the commands of the session's first list and does not
+follow a later change, while an iPhone's remote for it greys out what is left
+out and follows a change both ways. The Siri Remote's play/pause button sends
+`plps` whatever is offered. A stop button only shows for a live item
+(`IsAlwaysLive`): on the Apple TV's panel always, on the iPhone only when stop
+is offered. Its tap arrives as `stop`, sent again about every 200 ms for as
+long as playback goes on.
 
 **Type-130 remote-control channel — off by default.** A dedicated
 length-prefixed protobuf data channel (ChaCha20-Poly1305 with HKDF-SHA512
@@ -1236,7 +1255,7 @@ deny-list entry, not a policy retreat.
   `TEARDOWN` (macOS refuses to shut that connection down).
 - **Reverse event channel** — MediaRemote-eligible sessions (§8) derive
   independent `Events-Salt` keys, decrypt receiver HTTP requests (including
-  `sendMediaRemoteCommand` presses: `nitm`/`pitm`/`play`/`paus`/`plps`,
+  `sendMediaRemoteCommand` presses: `nitm`/`pitm`/`play`/`paus`/`plps`/`stop`,
   reported as `[EVENT] remote command=`, the `skpf`/`skpb` skip forward or
   back of Siri, reported as `[EVENT] remote command=skip interval_ms=<ms>`
   (negative for `skpb`) from its `kMRMediaRemoteOptionSkipInterval` seconds
@@ -1335,8 +1354,9 @@ deny-list entry, not a policy retreat.
   awaiting the next `START`, the orphan idle timeout, or `DISCONNECT`. The
   session stays in its playing state across EOF, so the timeout arms on the
   input closing rather than on that state (§12).
-- **Initial metadata** — pushed at the first START with a placeholder title if the
-  caller has not set any (Sonos withholds audio until it has metadata; the
+- **Initial metadata** — pushed at the first START with the placeholder title
+  "Music Assistant" if the caller has not set any (Sonos withholds audio until
+  it has metadata; the
   native flow also requires `RTP-Info` on the metadata request — Sonos 400s
   without it). Before the first START that `RTP-Info` carries the stream's
   timeline at the current wall time, just before its first frame: some
