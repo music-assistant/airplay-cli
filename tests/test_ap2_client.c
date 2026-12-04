@@ -2718,6 +2718,105 @@ static void test_mrp_artwork_push_status(void)
     puts("ap2_client MRP artwork push status tests passed");
 }
 
+/* A change of controls after the first now-playing push is posted on its
+ * own; an unchanged set posts nothing. One the receiver rejects goes out
+ * again with the next now-playing push, so the receiver does not keep the
+ * old buttons for the rest of the session. */
+static void test_mrp_controls_change(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = sockets[1];
+    peer->expected_requests = 13;
+    peer->reject_request = 7;
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_command_peer, peer) == 0);
+
+    ap2_device_info_t device = {
+        .name = "mrp controls test",
+        .address = "127.0.0.1",
+        .port = 7000,
+        .txt_records = "model=AppleTV11,1 features=0x4A7FDFD5,0x3C177FDE",
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+    ap2cl_test_set_splice(client, true);
+    assert(ap2cl_start(client, 0, NULL) == AP2_COMMIT_OK);
+    ap2cl_test_set_first_packet(client, false);
+    ap2cl_test_set_anchor_valid(client, true);
+
+    /* The test bypasses pairing, so hand the client a ready MRP context; the
+     * client owns it from here (ap2cl_destroy frees it). */
+    struct ap2_mrp_ctx *mrp = ap2_mrp_create(
+        "127.0.0.1", 7000, NULL, "0011223344556677", "controls sender",
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222", NULL, 0);
+    assert(mrp);
+    ap2cl_test_set_mrp(client, mrp);
+
+    /* First bundle: DMAP metadata, registration, the item push and the
+     * extended registration with the default list (requests 1-6). */
+    ap2_mrp_artwork_info_t info;
+    ap2_mrp_push_result_t push;
+    ap2_mrp_push_result_t art_push;
+    bool track_changed = false;
+    assert(ap2cl_set_metadata_ex(client, "Track One", "Artist", "Album", 180,
+                                 "item-1", NULL, NULL, 0, &track_changed,
+                                 &info, &push, &art_push));
+    assert(push.overall_status == 200);
+
+    /* A live source: its list is posted on its own and rejected (request
+     * 7). Naming the same set again posts nothing. */
+    ap2_remote_controls_t live = AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_PLAY) |
+                                 AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_STOP);
+    assert(ap2cl_set_controls(client, live) == 500);
+    assert(ap2cl_set_controls(client, live) == -1);
+
+    /* The next bundle carries the extended registration again, with the live
+     * list (requests 8-12). */
+    assert(ap2cl_set_metadata_ex(client, "Record player", "Living room", "",
+                                 0, "source-1", NULL, NULL, 0, &track_changed,
+                                 &info, &push, &art_push));
+    assert(push.overall_status == 200);
+
+    /* Back to everything: posted on its own and taken (request 13). */
+    assert(ap2cl_set_controls(client, AP2_REMOTE_CONTROLS_DEFAULT) == 200);
+
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    assert(peer->request_count == 13);
+    static const char *scrub = "kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey";
+    assert(request_has(&peer->requests[3], "updateMRSupportedCommands"));
+    assert(request_has(&peer->requests[3], scrub));
+    assert(request_has(&peer->requests[6], "updateMRSupportedCommands"));
+    assert(!request_has(&peer->requests[6], scrub));
+    assert(strcmp(peer->requests[7].method, "SET_PARAMETER") == 0);
+    assert(request_has(&peer->requests[8], "updateMRNowPlayingInfo"));
+    assert(request_has(&peer->requests[9], "updateMRSupportedCommands"));
+    assert(!request_has(&peer->requests[9], scrub));
+    assert(request_has(&peer->requests[10], "updateMRPlaybackState"));
+    assert(request_has(&peer->requests[11], "updateMRNowPlayingClient"));
+    assert(request_has(&peer->requests[12], "updateMRSupportedCommands"));
+    assert(request_has(&peer->requests[12], scrub));
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    free(peer);
+    puts("ap2_client MRP controls change tests passed");
+}
+
 /* An explicit --protocol airplay2 reaches the native flow on exactly the same
  * terms as auto, so an AirPlay-2-only receiver (no _raop service to fall back
  * on) is not routed into a RAOP-compatible flow it cannot answer. Only a real
@@ -4746,6 +4845,7 @@ int main(int argc, char **argv)
     test_splice_standby_publishes_paused();
     test_mrp_identical_metadata_skip();
     test_mrp_artwork_push_status();
+    test_mrp_controls_change();
     test_metadata_before_start_on_stream_timeline();
     test_native_volume();
     test_raopcl_metadata_before_first_frame_on_stream_timeline();

@@ -621,6 +621,53 @@ static void test_skip_command(const uint8_t secret[KEY_SIZE])
     assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_SKIP), "skip") == 0);
 }
 
+/* The receiver's stop button arrives as "stop" and is reported as a stop. */
+static void test_stop_command(const uint8_t secret[KEY_SIZE])
+{
+    uint8_t *body = NULL;
+    int body_len = build_param_command_body("stop", NULL, NULL, &body);
+    struct command_capture capture = run_seek_body(secret, body, body_len,
+                                                   NULL, 0);
+    free(body);
+    assert(capture.count == 1);
+    assert(capture.commands[0] == AP2_REMOTE_COMMAND_STOP);
+    assert(capture.values_ms[0] == -1);
+    assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_STOP), "stop") == 0);
+}
+
+/* CONTROLS= names the commands a caller acts on, with the names the events
+ * carry. A name that cannot be offered (shuffle, a skip, a toggle, a typo) is
+ * reported while the others still count. */
+static void test_controls_parse(void)
+{
+    static const ap2_remote_controls_t play =
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_PLAY);
+    static const ap2_remote_controls_t pause =
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_PAUSE);
+    static const ap2_remote_controls_t stop =
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_STOP);
+    static const struct {
+        const char *list;
+        ap2_remote_controls_t expected;
+        bool all_known;
+    } cases[] = {
+        {"play,pause,stop,next,previous,seek", AP2_REMOTE_CONTROLS_ALL, true},
+        {"play,pause,next,previous,seek", AP2_REMOTE_CONTROLS_DEFAULT, true},
+        {"play,stop", play | stop, true},
+        {"", 0, true},
+        {"play,,pause,", play | pause, true},
+        {"play,shuffle", play, false},
+        {"skip,play_pause", 0, false},
+        {"pla,playx", 0, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ap2_remote_controls_t controls = AP2_REMOTE_CONTROLS_ALL;
+        assert(ap2_remote_controls_parse(cases[i].list, &controls) ==
+               cases[i].all_known);
+        assert(controls == cases[i].expected);
+    }
+}
+
 /* Send one seek command; when `logs` is given, the log output is captured in it. */
 static struct command_capture run_seek_case(const uint8_t secret[KEY_SIZE],
                                             const struct seek_case *seek,
@@ -696,6 +743,8 @@ int main(void)
     test_seek_command(secret);
     test_seek_raw_real(secret);
     test_skip_command(secret);
+    test_stop_command(secret);
+    test_controls_parse();
 
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);

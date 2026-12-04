@@ -32,6 +32,10 @@ struct ap2_mrp_ctx;
 void ap2_mrp_set_remote_command_callback(
     struct ap2_mrp_ctx *m, ap2_remote_command_cb_t callback, void *userdata);
 
+/* Set the transport commands the supported-commands builders advertise
+ * (AP2_REMOTE_CONTROLS_DEFAULT until set). Takes effect on the next build. */
+void ap2_mrp_set_controls(struct ap2_mrp_ctx *m, ap2_remote_controls_t controls);
+
 typedef enum {
     AP2_MRP_PLAYBACK_PLAYING = 1,
     AP2_MRP_PLAYBACK_PAUSED = 2,
@@ -310,7 +314,8 @@ bool ap2_mrp_build_nowplaying_progress_command(struct ap2_mrp_ctx *m,
  *   - deviceinfo: {params:{data: <MRP DEVICE_INFO protobuf>}} — registers us as
  *     a now-playing origin.
  *   - supportedcommands: {type:"updateMRSupportedCommands", params:{...}} —
- *     declares the transport commands we accept (MRMediaRemoteCommand numbering).
+ *     declares the transport commands of the controls (MRMediaRemoteCommand
+ *     numbering).
  * Caller frees *out.
  */
 bool ap2_mrp_build_deviceinfo_command(struct ap2_mrp_ctx *m,

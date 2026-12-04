@@ -606,7 +606,7 @@ static bool test_set_track_bundle(void)
 /* A duration-less bundle for the same item keeps the known total (the
  * timeline "update" push never re-supplies Duration, so a zero would strip
  * the receiver's total on the next replace push); a new item with unknown
- * duration must not inherit the previous track's length. */
+ * duration must not inherit the previous track's length, and is live. */
 static bool test_set_track_duration_keep(void)
 {
     struct ap2_mrp_ctx *mrp = ap2_mrp_create(
@@ -623,6 +623,8 @@ static bool test_set_track_duration_keep(void)
     int body_len = 0;
     CHECK(ap2_mrp_build_nowplaying_command(mrp, &body, &body_len));
     CHECK(bplist_contains_real(body, (size_t)body_len, 180.0));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteNowPlayingInfoIsAlwaysLive"));
     free(body);
 
     /* Tag refinement without a total (DURATION=0): the same item keeps its
@@ -635,15 +637,20 @@ static bool test_set_track_duration_keep(void)
     CHECK(bytes_contain_string(body, (size_t)body_len,
                                "kMRMediaRemoteNowPlayingInfoDuration"));
     CHECK(bplist_contains_real(body, (size_t)body_len, 180.0));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteNowPlayingInfoIsAlwaysLive"));
     free(body);
 
-    /* A track change with unknown duration: no Duration key, not 180s. */
+    /* A track change with unknown duration: no Duration key, not 180s, and
+     * the item shows as live. */
     CHECK(ap2_mrp_set_track(mrp, "Track Two", "Artist", "Album", 0, "item-2",
                             NULL, NULL, 0, &track_changed, &info));
     CHECK(track_changed);
     CHECK(ap2_mrp_build_nowplaying_command(mrp, &body, &body_len));
     CHECK(!bytes_contain_string(body, (size_t)body_len,
                                 "kMRMediaRemoteNowPlayingInfoDuration"));
+    CHECK(bytes_contain_string(body, (size_t)body_len,
+                               "kMRMediaRemoteNowPlayingInfoIsAlwaysLive"));
     free(body);
 
     /* The settled total for the new item lands normally. */
@@ -652,6 +659,8 @@ static bool test_set_track_duration_keep(void)
     CHECK(!track_changed);
     CHECK(ap2_mrp_build_nowplaying_command(mrp, &body, &body_len));
     CHECK(bplist_contains_real(body, (size_t)body_len, 200.0));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteNowPlayingInfoIsAlwaysLive"));
     free(body);
 
     ap2_mrp_destroy(mrp);
@@ -699,6 +708,77 @@ static bool test_supportedcommands_scrubbable_seek(void)
 
     ap2_mrp_destroy(mrp);
     puts("MRP supported commands tests passed");
+    return true;
+}
+
+/* Whether the list holds the enabled command-info entry, without options, of
+ * an MRMediaRemoteCommand. */
+static bool supported_commands_has(const uint8_t *body, int body_len,
+                                   int command)
+{
+    ap2_pl_node *info = ap2_pl_dict();
+    ap2_pl_dict_set(info, "kCommandInfoCommandKey", ap2_pl_int(command));
+    ap2_pl_dict_set(info, "kCommandInfoEnabledKey", ap2_pl_bool(true));
+    uint8_t *expected = NULL;
+    int expected_len = ap2_pl_serialize(info, &expected);
+    ap2_pl_free(info);
+    bool found = expected_len > 0 &&
+                 bytes_contain(body, (size_t)body_len,
+                               expected, (size_t)expected_len);
+    free(expected);
+    return found;
+}
+
+/* The list holds the commands of the caller's controls only: the toggle goes
+ * with pause, the skips and fast-forward/rewind with seek, and shuffle and
+ * repeat are never in it. */
+static bool test_supportedcommands_controls(void)
+{
+    struct ap2_mrp_ctx *mrp = ap2_mrp_create(
+        "127.0.0.1", 7000, NULL, "0011223344556677", "Test sender",
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222", NULL, 0);
+    CHECK(mrp != NULL);
+    uint8_t *body = NULL;
+    int body_len = 0;
+
+    /* Until the caller names its own: everything but stop. */
+    static const int offered[] = { 0, 1, 2, 4, 5, 8, 9, 10, 11 };
+    CHECK(ap2_mrp_build_supportedcommands_command(mrp, &body, &body_len));
+    for (size_t i = 0; i < sizeof(offered) / sizeof(offered[0]); i++)
+        CHECK(supported_commands_has(body, body_len, offered[i]));
+    CHECK(!supported_commands_has(body, body_len, 3));
+    CHECK(bytes_contain_string(
+        body, (size_t)body_len,
+        "kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey"));
+    CHECK(bytes_contain_string(
+        body, (size_t)body_len,
+        "kMRMediaRemoteCommandInfoPreferredIntervalsKey"));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteCommandInfoShuffleMode"));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteCommandInfoRepeatMode"));
+    free(body);
+
+    /* A live source that can be started and stopped only. */
+    ap2_mrp_set_controls(mrp, AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_PLAY) |
+                                  AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_STOP));
+    static const int left_out[] = { 1, 2, 4, 5, 8, 9, 10, 11 };
+    CHECK(ap2_mrp_build_supportedcommands_command(mrp, &body, &body_len));
+    CHECK(supported_commands_has(body, body_len, 0));
+    CHECK(supported_commands_has(body, body_len, 3));
+    for (size_t i = 0; i < sizeof(left_out) / sizeof(left_out[0]); i++)
+        CHECK(!supported_commands_has(body, body_len, left_out[i]));
+    CHECK(!bytes_contain_string(
+        body, (size_t)body_len,
+        "kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey"));
+    CHECK(!bytes_contain_string(
+        body, (size_t)body_len,
+        "kMRMediaRemoteCommandInfoPreferredIntervalsKey"));
+    free(body);
+
+    ap2_mrp_destroy(mrp);
+    puts("MRP supported commands controls tests passed");
     return true;
 }
 
@@ -777,6 +857,7 @@ int main(int argc, char **argv)
         !test_set_track_bundle() ||
         !test_set_track_duration_keep() ||
         !test_supportedcommands_scrubbable_seek() ||
+        !test_supportedcommands_controls() ||
         !test_push_result_scope())
         return 1;
     for (int i = 1; i < argc; i++) {

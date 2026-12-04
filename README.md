@@ -36,6 +36,8 @@ Protocol and architecture detail lives in `DESIGN.md`; open work in `TODO.md`.
   logged as a `set-position command without a usable position` warning
   carrying the payload in hex. A skip by Siri is reported as
   `[EVENT] remote command=skip interval_ms=<ms>`, negative for a skip back.
+  The receiver offers the transport controls the caller names with
+  `CONTROLS=`; its stop button is reported as `[EVENT] remote command=stop`.
 - **PTP timing**: an in-process gPTP-dialect grandmaster engine, plus a
   shared-clock daemon mode (`--ptp-daemon`/`--ptp-shared`) for multi-room.
 - **Route auto-selection** (`--protocol auto`): the binary picks RAOP vs
@@ -323,7 +325,16 @@ stdin, the single persistent audio input for the whole process lifetime.
   value clears the staging), followed by `ACTION=SENDMETA` to push the set —
   metadata and the staged artwork as one bundle; the staged path is consumed
   by that push. `ARTWORK=<local file path or http:// imageproxy URL>` pushes
-  artwork on its own, outside a track change.
+  artwork on its own, outside a track change. An item without a duration
+  (`DURATION=0`) shows as live on Apple receivers: LIVE in place of the time
+  bar, and a stop button.
+- `CONTROLS=<names>` — the transport controls an Apple receiver offers on its
+  now-playing screen (MediaRemote sessions): a comma-separated list of the
+  remote commands the caller acts on, from `play`, `pause`, `stop`, `next`,
+  `previous` and `seek` (which also brings the receiver's skip and
+  fast-forward/rewind). Until it is sent, `play,pause,next,previous,seek` is
+  offered; an empty value offers none. A change during the session reaches
+  the receiver right away. Shuffle and repeat are not offered.
 
 `[STATUS] stopped` acknowledges `ACTION=STOP` once the receiver session has
 ended: the RTSP `TEARDOWN` was answered, or given up on after a second. A caller

@@ -549,6 +549,13 @@ int ap2cl_mrp_channel_status(struct ap2cl_s *p);
  * Returns 1 (2xx), 0, or -1 (not applicable). */
 int ap2cl_mrp_register(struct ap2cl_s *p);
 
+/* Set the transport commands the receiver offers on its now-playing screen
+ * (AP2_REMOTE_CONTROLS_DEFAULT until set). A change after the first
+ * now-playing push is sent to the receiver right away, and again with the
+ * next now-playing push when the receiver rejects it. Returns the HTTP status
+ * of that send, or -1 when nothing was sent. */
+int ap2cl_set_controls(struct ap2cl_s *p, ap2_remote_controls_t controls);
+
 /* Set RAOP-compatible properties (mDNS fields, interface, credentials).
  * Must be called before ap2cl_connect(). */
 void ap2cl_set_raop_props(struct ap2cl_s *p,

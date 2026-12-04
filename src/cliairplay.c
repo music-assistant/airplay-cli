@@ -899,6 +899,12 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
             }
             free(image);
         }
+    } else if (strcmp(key, "CONTROLS") == 0) {
+        ap2_remote_controls_t controls = 0;
+        if (!ap2_remote_controls_parse(value, &controls))
+            LOG_WARN("CONTROLS=%s names a command that cannot be offered", value);
+        if (cfg->protocol == PROTO_AIRPLAY2 && g_ap2cl)
+            mrp_status_report(ap2cl_set_controls(g_ap2cl, controls));
     } else if (strcmp(key, "VOLUME") == 0) {
         int vol = atoi(value);
         LOG_INFO("Setting volume to: %d", vol);
@@ -1118,7 +1124,7 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
  * commanded START, before any PCM is sent. */
 static void send_initial_metadata(const cli_config_t *cfg)
 {
-    const char *title = (g_metadata.title && *g_metadata.title) ? g_metadata.title : "cliairplay";
+    const char *title = (g_metadata.title && *g_metadata.title) ? g_metadata.title : "Music Assistant";
     send_track_metadata(cfg, title);
 }
 

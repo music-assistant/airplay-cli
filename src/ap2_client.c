@@ -281,6 +281,7 @@ struct ap2cl_s {
     bool mrp_extended_registered;
     bool mrp_progress_push_full;  /* receiver rejected the "update" policy;
                                      timeline pushes use the full replace */
+    ap2_remote_controls_t mrp_controls;  /* advertised transport commands */
     int mrp_last_playback_state;
     /* Identity of the last metadata bundle that fully delivered (DMAP, and
      * the MRP push where active): a byte-identical repeat is skipped end to
@@ -1799,6 +1800,7 @@ static void ap2_native_setup_mrp(struct ap2cl_s *p)
     if (!p->mrp) return;
     ap2_mrp_set_remote_command_callback(
         p->mrp, ap2_remote_command_received, p);
+    ap2_mrp_set_controls(p->mrp, p->mrp_controls);
     if (!ap2_mrp_attach_events(p->mrp, p->events_sock)) {
         LOG_WARN("[MRP] event-channel attach failed; degrading to no-MRP");
         ap2_mrp_destroy(p->mrp);
@@ -3454,6 +3456,7 @@ struct ap2cl_s *ap2cl_create(
     atomic_init(&p->media_healthy, true);
     atomic_init(&p->feedback_failures, 0);
     atomic_init(&p->mrp_event_health, -1);
+    p->mrp_controls = AP2_REMOTE_CONTROLS_DEFAULT;
     atomic_init(&p->feedback_stop, true);
     /* Set before the first START, so the metadata and progress pushed ahead
      * of it already land on the stream's timeline. */
@@ -5426,6 +5429,7 @@ static void ap2_mrp_ready(struct ap2cl_s *p)
     if (!p->mrp) return;
     ap2_mrp_set_remote_command_callback(
         p->mrp, ap2_remote_command_received, p);
+    ap2_mrp_set_controls(p->mrp, p->mrp_controls);
     if (!ap2_mrp_attach_events(p->mrp, p->events_sock)) {
         LOG_WARN("[MRP] event-channel attach failed; MediaRemote disabled");
         ap2_mrp_destroy(p->mrp);
@@ -5729,6 +5733,30 @@ int ap2cl_mrp_register(struct ap2cl_s *p)
     if (!p) return -1;
     pthread_mutex_lock(&p->mrp_publish_lock);
     int status = ap2cl_mrp_register_serialized(p);
+    pthread_mutex_unlock(&p->mrp_publish_lock);
+    return status;
+}
+
+int ap2cl_set_controls(struct ap2cl_s *p, ap2_remote_controls_t controls)
+{
+    if (!p) return -1;
+    int status = -1;
+    pthread_mutex_lock(&p->mrp_publish_lock);
+    pthread_mutex_lock(&p->mrp_lock);
+    bool changed = p->mrp_controls != controls;
+    p->mrp_controls = controls;
+    if (p->mrp) ap2_mrp_set_controls(p->mrp, controls);
+    pthread_mutex_unlock(&p->mrp_lock);
+    /* The first now-playing push carries the list; once the receiver holds
+     * it, a change is sent on its own, as an Apple sender does. A change the
+     * receiver did not take goes out again with the next now-playing push. */
+    if (changed && p->mrp_extended_registered && p->sock_fd >= 0) {
+        status = ap2_mrp_post_command(
+            p, ap2_mrp_build_supportedcommands_command,
+            "[MRP] /command updateMRSupportedCommands");
+        if (!ap2_mrp_status_ok(status))
+            p->mrp_extended_registered = false;
+    }
     pthread_mutex_unlock(&p->mrp_publish_lock);
     return status;
 }
