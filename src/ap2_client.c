@@ -5748,11 +5748,15 @@ int ap2cl_set_controls(struct ap2cl_s *p, ap2_remote_controls_t controls)
     if (p->mrp) ap2_mrp_set_controls(p->mrp, controls);
     pthread_mutex_unlock(&p->mrp_lock);
     /* The first now-playing push carries the list; once the receiver holds
-     * it, a change is sent on its own, as an Apple sender does. */
-    if (changed && p->mrp_extended_registered && p->sock_fd >= 0)
+     * it, a change is sent on its own, as an Apple sender does. A change the
+     * receiver did not take goes out again with the next now-playing push. */
+    if (changed && p->mrp_extended_registered && p->sock_fd >= 0) {
         status = ap2_mrp_post_command(
             p, ap2_mrp_build_supportedcommands_command,
             "[MRP] /command updateMRSupportedCommands");
+        if (!ap2_mrp_status_ok(status))
+            p->mrp_extended_registered = false;
+    }
     pthread_mutex_unlock(&p->mrp_publish_lock);
     return status;
 }
