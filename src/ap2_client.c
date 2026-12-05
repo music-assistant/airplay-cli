@@ -227,6 +227,7 @@ struct ap2cl_s {
     char *active_remote;
     char *iface;
     char *publish_ip;         /* address we advertise to the device (multi-homed) */
+    char *client_name;        /* sending app's name (--client-name), NULL if unset */
     struct in_addr bind_addr; /* resolved local bind address (INADDR_ANY if none) */
     char *secret;
     char *password;
@@ -1722,6 +1723,13 @@ const char *ap2_build_setpeers(bool timing_peers, const char *our_id, uint64_t o
     return timing_peers ? "SETPEERSX" : "SETPEERS";
 }
 
+/* Sender name the MRP channel announces: the caller's --name, else its
+ * client name. */
+static const char *ap2_mrp_sender_name(const struct ap2cl_s *p)
+{
+    return (p->device.name && *p->device.name) ? p->device.name : p->client_name;
+}
+
 /* Issue the type-130 remote-control (MRP) data-channel stream SETUP on the
  * already-verified RTSP session, then attach the MRP sender to the returned
  * dataPort (DESIGN.md §8, the "combined/piggyback" model). This is
@@ -1794,7 +1802,7 @@ static void ap2_native_setup_mrp(struct ap2cl_s *p)
         size_t kdf_len = 0;
         const uint8_t *kdf = ap2_hap_get_kdf_secret(p->hap, &kdf_len);
         p->mrp = ap2_mrp_create(p->device.address, p->device.port,
-                                p->auth_credentials, p->dacp_id, p->device.name,
+                                p->auth_credentials, p->dacp_id, ap2_mrp_sender_name(p),
                                 p->session_uuid, p->group_uuid, kdf, kdf_len);
     }
     if (!p->mrp) return;
@@ -3561,6 +3569,7 @@ bool ap2cl_destroy(struct ap2cl_s *p)
     if (p->ctrl_sock >= 0) close(p->ctrl_sock);
     if (p->events_sock >= 0) close(p->events_sock);
     free(p->dacp_id); free(p->active_remote); free(p->iface); free(p->publish_ip);
+    free(p->client_name);
     free(p->secret); free(p->password); free(p->et); free(p->md); free(p->am);
     free(p->auth_credentials);
     free(p->info_txt);
@@ -3596,6 +3605,13 @@ void ap2cl_set_publish_ip(struct ap2cl_s *p, const char *ip)
     if (!p || !ip) return;
     free(p->publish_ip);
     p->publish_ip = strdup(ip);
+}
+
+void ap2cl_set_client_name(struct ap2cl_s *p, const char *name)
+{
+    if (!p || !name) return;
+    free(p->client_name);
+    p->client_name = strdup(name);
 }
 
 /* Effective splice queue depth: the compiled default unless the caller
@@ -5424,7 +5440,7 @@ static void ap2_mrp_ready(struct ap2cl_s *p)
     size_t kdf_len = 0;
     const uint8_t *kdf = ap2_hap_get_kdf_secret(p->hap, &kdf_len);
     p->mrp = ap2_mrp_create(p->device.address, p->device.port, p->auth_credentials,
-                            p->dacp_id, p->device.name,
+                            p->dacp_id, ap2_mrp_sender_name(p),
                             p->session_uuid, p->group_uuid, kdf, kdf_len);
     if (!p->mrp) return;
     ap2_mrp_set_remote_command_callback(

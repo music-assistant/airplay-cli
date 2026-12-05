@@ -1377,9 +1377,10 @@ static const char *test_no_pin(void *arg)
     return NULL;
 }
 
-/* The PIN request names the sender (OS 27 receivers show no code otherwise);
- * the pair-setup steps that follow do not. */
-static void test_pair_pin_start_names_the_client(void)
+/* Run a PIN pair-setup that the device cuts short and assert that only its
+ * /pair-pin-start request names the sender, as expected_header. */
+static void assert_pair_pin_start_header(const char *client_name,
+                                         const char *expected_header)
 {
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -1392,7 +1393,7 @@ static void test_pair_pin_start_names_the_client(void)
     const uint8_t client_id[] = "0123456789ABCDEF";
     ap2_hap_set_client_id(hap, client_id, 16);
     char creds[193];
-    assert(!ap2_hap_pair_setup_pin(hap, sockets[0], test_no_pin, NULL, creds));
+    assert(!ap2_hap_pair_setup_pin(hap, sockets[0], client_name, test_no_pin, NULL, creds));
     ap2_hap_destroy(hap);
     close(sockets[0]);
 
@@ -1403,9 +1404,19 @@ static void test_pair_pin_start_names_the_client(void)
     close(sockets[1]);
     char *setup = strstr(sent, "POST /pair-setup ");
     assert(strncmp(sent, "POST /pair-pin-start ", 21) == 0 && setup);
-    char *name = strstr(sent, "X-Apple-Client-Name: Music Assistant\r\n");
+    char *name = strstr(sent, expected_header);
     assert(name && name < setup);
     assert(!strstr(setup, "X-Apple-Client-Name"));
+}
+
+/* The PIN request names the sender (OS 27 receivers show no code otherwise):
+ * the caller's client name, or the default when it gives none. The pair-setup
+ * steps that follow do not. */
+static void test_pair_pin_start_names_the_client(void)
+{
+    assert_pair_pin_start_header("Test Sender", "X-Apple-Client-Name: Test Sender\r\n");
+    assert_pair_pin_start_header(NULL, "X-Apple-Client-Name: AirPlay\r\n");
+    assert_pair_pin_start_header("", "X-Apple-Client-Name: AirPlay\r\n");
     puts("ap2_hap pair-pin-start client name tests passed");
 }
 
