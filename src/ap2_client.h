@@ -604,6 +604,10 @@ void ap2cl_set_buffered(struct ap2cl_s *p, bool enable);
  * Defaults to the bind/source address when unset. */
 void ap2cl_set_publish_ip(struct ap2cl_s *p, const char *ip);
 
+/* Set the sending app's name, announced on the MRP now-playing channel when
+ * the device info carries no name. */
+void ap2cl_set_client_name(struct ap2cl_s *p, const char *name);
+
 /* Return the requested format and the /info-advertised format capabilities
  * (populated by the native flow's GET /info; zeroed otherwise). */
 void ap2cl_format_capabilities(struct ap2cl_s *p,

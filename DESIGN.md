@@ -1354,9 +1354,9 @@ deny-list entry, not a policy retreat.
   awaiting the next `START`, the orphan idle timeout, or `DISCONNECT`. The
   session stays in its playing state across EOF, so the timeout arms on the
   input closing rather than on that state (§12).
-- **Initial metadata** — pushed at the first START with the placeholder title
-  "Music Assistant" if the caller has not set any (Sonos withholds audio until
-  it has metadata; the
+- **Initial metadata** — pushed at the first START with the `--client-name`
+  (default "AirPlay") as placeholder title if the caller has not set any
+  (Sonos withholds audio until it has metadata; the
   native flow also requires `RTP-Info` on the metadata request — Sonos 400s
   without it). Before the first START that `RTP-Info` carries the stream's
   timeline at the current wall time, just before its first frame: some

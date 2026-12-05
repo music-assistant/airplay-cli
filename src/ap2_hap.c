@@ -547,34 +547,41 @@ static bool hap_verify_status_ok(const char *label, const uint8_t *data, int len
 
 /*
  * POST a TLV body to /pair-setup (X-Apple-HKP: 4 = transient, 3 = full
- * HomeKit pairing with a PIN) and read the complete RTSP response. Returns
- * the HTTP status code (0 on transport error) and points *resp_body (with
- * *resp_body_len) at the body inside resp_buf. A non-200 reply is dumped
- * under label before returning.
+ * HomeKit pairing with a PIN) and read the complete RTSP response. A non-NULL
+ * client_name goes out as X-Apple-Client-Name. Returns the HTTP status code
+ * (0 on transport error) and points *resp_body (with *resp_body_len) at the
+ * body inside resp_buf. A non-200 reply is dumped under label before
+ * returning.
  */
 static int hap_post_pair_setup_path(int sock_fd, const char *path, int cseq, int hkp,
+                               const char *client_name,
                                const uint8_t *body, int body_len,
                                uint8_t *resp_buf, int resp_buf_size,
                                uint8_t **resp_body, int *resp_body_len,
                                const char *label)
 {
-    bool pin_start = strcmp(path, "/pair-pin-start") == 0;
     char http_req[320];
     int hdr_len = snprintf(http_req, sizeof(http_req),
         "POST %s RTSP/1.0\r\n"
         "User-Agent: " AP2_USER_AGENT "\r\n"
-        "%s"
+        "%s%s%s"
         "Content-Type: application/octet-stream\r\n"
         "X-Apple-HKP: %d\r\n"
         "CSeq: %d\r\n"
         "Content-Length: %d\r\n"
         "\r\n", path,
-        pin_start ? "X-Apple-Client-Name: " AP2_CLIENT_NAME "\r\n" : "",
+        client_name ? "X-Apple-Client-Name: " : "",
+        client_name ? client_name : "",
+        client_name ? "\r\n" : "",
         hkp, cseq, body_len);
 
     *resp_body = NULL;
     *resp_body_len = 0;
 
+    if (hdr_len < 0 || hdr_len >= (int)sizeof(http_req)) {
+        LOG_ERROR("[HAP] %s request headers do not fit (CSeq %d)", label, cseq);
+        return 0;
+    }
     if (write(sock_fd, http_req, hdr_len) != hdr_len ||
         (body_len > 0 && write(sock_fd, body, body_len) != body_len)) {
         LOG_ERROR("[HAP] Failed to send pair-setup request (CSeq %d)", cseq);
@@ -1079,7 +1086,7 @@ bool ap2_hap_pair_setup_transient(struct ap2_hap_ctx *ctx, int sock_fd,
     tlv_add_uint8(&msg1, TLV_METHOD, 0x00);
     tlv_add_uint8(&msg1, TLV_FLAGS, HAP_TRANSIENT_FLAG);
 
-    int status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 1, 4, msg1.data, msg1.len,
+    int status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 1, 4, NULL, msg1.data, msg1.len,
                                      resp_buf, sizeof(resp_buf), &body, &body_len,
                                      "pair-setup M1");
     tlv_free(&msg1);
@@ -1143,7 +1150,7 @@ bool ap2_hap_pair_setup_transient(struct ap2_hap_ctx *ctx, int sock_fd,
     tlv_add(&msg3, TLV_PUBLIC_KEY, a_pub, a_pub_len);
     tlv_add(&msg3, TLV_PROOF, proof_m1, SRP_HASH_LEN);
 
-    status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 2, 4, msg3.data, msg3.len,
+    status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 2, 4, NULL, msg3.data, msg3.len,
                                  resp_buf, sizeof(resp_buf), &body, &body_len,
                                  "pair-setup M3");
     tlv_free(&msg3);
@@ -1220,6 +1227,7 @@ fail:
 }
 
 bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
+                            const char *client_name,
                             ap2_hap_pin_cb pin_cb, void *pin_arg,
                             char creds_hex_out[193])
 {
@@ -1244,7 +1252,10 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
     /* Apple TV / HomePod display the PIN only after /pair-pin-start; HomeKit
      * accessories with a printed code do not need it, so treat any response as
      * success and continue. */
-    int status = hap_post_pair_setup_path(sock_fd, "/pair-pin-start", 0, 3, NULL, 0,
+    int status = hap_post_pair_setup_path(sock_fd, "/pair-pin-start", 0, 3,
+                                          client_name && *client_name
+                                              ? client_name : AP2_DEFAULT_CLIENT_NAME,
+                                          NULL, 0,
                                           resp_buf, sizeof(resp_buf), &body, &body_len,
                                           "pair-pin-start");
     LOG_INFO("[HAP] /pair-pin-start -> %d (device should now show its PIN)", status);
@@ -1254,7 +1265,7 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
     tlv_init(&msg1);
     tlv_add_uint8(&msg1, TLV_STATE, 0x01);
     tlv_add_uint8(&msg1, TLV_METHOD, 0x00);
-    status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 1, 3, msg1.data, msg1.len,
+    status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 1, 3, NULL, msg1.data, msg1.len,
                                          resp_buf, sizeof(resp_buf), &body, &body_len,
                                          "pair-setup PIN M1");
     tlv_free(&msg1);
@@ -1312,7 +1323,7 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
     tlv_add_uint8(&msg3, TLV_STATE, 0x03);
     tlv_add(&msg3, TLV_PUBLIC_KEY, a_pub, a_pub_len);
     tlv_add(&msg3, TLV_PROOF, proof_m1, SRP_HASH_LEN);
-    status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 2, 3, msg3.data, msg3.len,
+    status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 2, 3, NULL, msg3.data, msg3.len,
                                      resp_buf, sizeof(resp_buf), &body, &body_len,
                                      "pair-setup PIN M3");
     tlv_free(&msg3);
@@ -1408,7 +1419,7 @@ bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
         tlv_init(&msg5);
         tlv_add_uint8(&msg5, TLV_STATE, 0x05);
         tlv_add(&msg5, TLV_ENCRYPTED, enc_in, sub_len + HAP_TAG_SIZE);
-        status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 3, 3, msg5.data, msg5.len,
+        status = hap_post_pair_setup_path(sock_fd, "/pair-setup", 3, 3, NULL, msg5.data, msg5.len,
                                          resp_buf, sizeof(resp_buf), &body, &body_len,
                                          "pair-setup PIN M5");
         tlv_free(&msg5);
