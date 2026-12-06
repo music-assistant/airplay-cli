@@ -20,9 +20,9 @@
  */
 #define AP2_USER_AGENT "AirPlay/670.6.2"
 
-/* Sender name a receiver on OS 27 shows next to its pairing code; it shows no
- * code at all when /pair-pin-start does not name the sender. */
-#define AP2_CLIENT_NAME "Music Assistant"
+/* Name of the sending app when the caller gives none (--client-name): receivers
+ * show it next to their pairing code and as the placeholder now-playing title. */
+#define AP2_DEFAULT_CLIENT_NAME "AirPlay"
 
 /*
  * HAP pairing context.
@@ -118,11 +118,15 @@ typedef const char *(*ap2_hap_pin_cb)(void *arg);
  *
  * :param ctx: HAP context created without credentials.
  * :param sock_fd: connected TCP socket to the device's RTSP port.
+ * :param client_name: sender name the device shows next to its PIN; NULL or
+ *                     empty selects AP2_DEFAULT_CLIENT_NAME. A receiver on
+ *                     OS 27 shows no PIN at all for a request without one.
  * :param pin_cb: callback returning the on-screen PIN (NULL aborts).
  * :param pin_arg: opaque argument passed to pin_cb.
  * :param creds_hex_out: receives the credentials (192 hex chars + NUL).
  */
 bool ap2_hap_pair_setup_pin(struct ap2_hap_ctx *ctx, int sock_fd,
+                            const char *client_name,
                             ap2_hap_pin_cb pin_cb, void *pin_arg,
                             char creds_hex_out[193]);
 

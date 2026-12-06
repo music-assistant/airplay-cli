@@ -102,7 +102,8 @@ typedef struct {
  *                          accepted by Apple TV (DESIGN.md §8).
  * :param dacp_id: DACP identifier; doubles as our stable MRP device identifier
  *                 and (sidecar model) the pair-verify client identity.
- * :param device_name: sender display name to advertise (DEVICE_INFO).
+ * :param device_name: sender display name to advertise (DEVICE_INFO);
+ *                     AP2_DEFAULT_CLIENT_NAME when NULL or empty.
  * :param session_uuid: UUID of the AirPlay audio session this state belongs to.
  * :param group_uuid: AirPlay group UUID advertised in the session SETUP.
  * :param secret: HKDF input for the event and DataStream channel keys of the

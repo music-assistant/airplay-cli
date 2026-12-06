@@ -41,6 +41,7 @@
 
 #include "cross_log.h"
 #include "ap2_bplist.h"
+#include "ap2_hap.h"
 #include "ap2_io.h"
 #include "ap2_plist.h"
 #include "ap2_mrp.h"
@@ -1486,7 +1487,7 @@ struct ap2_mrp_ctx *ap2_mrp_create(const char *host, int port,
     m->port = port;
     m->auth_credentials = auth_credentials ? mrp_strdup(auth_credentials) : NULL;
     m->dacp_id = mrp_strdup(dacp_id && *dacp_id ? dacp_id : "cliairplay");
-    m->name = mrp_strdup(device_name && *device_name ? device_name : "Music Assistant");
+    m->name = mrp_strdup(device_name && *device_name ? device_name : AP2_DEFAULT_CLIENT_NAME);
     m->session_uuid = mrp_strdup(session_uuid);
     m->group_uuid = mrp_strdup(group_uuid);
     mrp_identity_uuid(m->dacp_id, m->device_uuid);

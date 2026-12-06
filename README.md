@@ -213,6 +213,7 @@ cliairplay [options] --cmdpipe <path> <host_ip>
 | `--activeremote <id>` | Active-Remote ID for DACP callbacks. |
 | `--cmdpipe <path>` | Required named pipe for runtime commands and metadata (see below). Audio is not carried here — it is the process stdin. |
 | `--udn <name>` | UDN / instance name used for mDNS. |
+| `--client-name <name>` | Name of the sending app (default: `AirPlay`). Receivers show it next to their PIN during `--pair-setup` and as the now-playing title until the first metadata arrives. At most 64 bytes, no control characters. |
 | `--debug <0-9>` | Log verbosity (default: 3). |
 
 ### RAOP

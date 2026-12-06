@@ -84,6 +84,7 @@ typedef struct {
     char *active_remote;
     char *cmdpipe;
     char *udn;
+    char *client_name;      /* sending app's name on receiver screens */
 
     /* RAOP-specific */
     bool encrypt;
@@ -1120,11 +1121,11 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
 }
 
 /* Some receivers (notably Sonos) will not emit audio until they have received
- * metadata. Push the current values (or a placeholder title) at the first
- * commanded START, before any PCM is sent. */
+ * metadata. Push the current values (or the client name as placeholder title)
+ * at the first commanded START, before any PCM is sent. */
 static void send_initial_metadata(const cli_config_t *cfg)
 {
-    const char *title = (g_metadata.title && *g_metadata.title) ? g_metadata.title : "Music Assistant";
+    const char *title = (g_metadata.title && *g_metadata.title) ? g_metadata.title : cfg->client_name;
     send_track_metadata(cfg, title);
 }
 
@@ -1769,6 +1770,7 @@ static int run_airplay2(cli_config_t *cfg)
         ap2cl_force_native(client);
     if (cfg->publish_ip)
         ap2cl_set_publish_ip(client, cfg->publish_ip);
+    ap2cl_set_client_name(client, cfg->client_name);
     ap2cl_set_ptp(client, cfg->route.ptp);
     if (cfg->splice_depth_ms > 0)
         ap2cl_set_splice_depth_ms(client, cfg->splice_depth_ms);
@@ -2241,7 +2243,8 @@ static int run_pair_setup(cli_config_t *cfg)
     ap2_hap_set_client_id(hap, (const uint8_t *)upper_dacp, len);
 
     char creds[193];
-    bool ok = ap2_hap_pair_setup_pin(hap, sock, pair_setup_pin_prompt, NULL, creds);
+    bool ok = ap2_hap_pair_setup_pin(hap, sock, cfg->client_name,
+                                     pair_setup_pin_prompt, NULL, creds);
     ap2_hap_destroy(hap);
     close(sock);
 
@@ -2300,6 +2303,20 @@ static int run_ptp_daemon(cli_config_t *cfg)
 
 /* ---- Usage ---- */
 
+/* The client name goes out in an RTSP header of a fixed-size request. */
+#define CLIENT_NAME_MAX 64
+
+static bool client_name_valid(const char *name)
+{
+    size_t len = strlen(name);
+    if (len > CLIENT_NAME_MAX) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
 static void print_usage(const char *name)
 {
     printf("cliairplay v%s - Unified AirPlay streaming CLI\n\n", CLIAIRPLAY_VERSION);
@@ -2322,6 +2339,9 @@ static void print_usage(const char *name)
     printf("  --cmdpipe <path>           Required named pipe for commands and metadata\n");
     printf("                             (audio is the process stdin, not this pipe)\n");
     printf("  --udn <name>               UDN name for mDNS\n");
+    printf("  --client-name <name>       Name of the sending app, shown by receivers on\n");
+    printf("                             their pairing prompt and until metadata arrives\n");
+    printf("                             (default: " AP2_DEFAULT_CLIENT_NAME ")\n");
     printf("  --samplerate <rate>        Sample rate (default: 44100)\n");
     printf("  --bitdepth <bits>          Bit depth: 16 or 24 (default: 16). 24-bit\n");
     printf("                             uses native AirPlay 2 ALAC (0x80000/0x200000)\n");
@@ -2399,6 +2419,7 @@ int main(int argc, char *argv[])
         .lead_ms = 2000,
         .debug_level = 3,
         .dacp_id = "1A2B3D4EA1B2C3D4",
+        .client_name = AP2_DEFAULT_CLIENT_NAME,
         .active_remote = "ap5918800d",
         .sample_rate = 44100,
         .bit_depth = 16,
@@ -2424,6 +2445,7 @@ int main(int argc, char *argv[])
         {"activeremote", required_argument, 0, 'R'},
         {"cmdpipe",      required_argument, 0, 'C'},
         {"udn",          required_argument, 0, 'U'},
+        {"client-name",  required_argument, 0, 1017},
         {"samplerate",   required_argument, 0, 'r'},
         {"bitdepth",     required_argument, 0, 'b'},
         {"channels",     required_argument, 0, 'c'},
@@ -2486,6 +2508,7 @@ int main(int argc, char *argv[])
         case 'R': cfg.active_remote = optarg; break;
         case 'C': cfg.cmdpipe = optarg; break;
         case 'U': cfg.udn = optarg; break;
+        case 1017: cfg.client_name = optarg; break;
         case 'r': cfg.sample_rate = atoi(optarg); break;
         case 'b': cfg.bit_depth = atoi(optarg); break;
         case 'c': cfg.channels = atoi(optarg); break;
@@ -2554,6 +2577,12 @@ int main(int argc, char *argv[])
     bool clock_raw = host_clock_offset_ns(&clock_offset_ns);
     if (clock_rate_given && !clock_raw) {
         fprintf(stderr, "--clock-rate-ppb needs --clock-offset-ns\n");
+        return 1;
+    }
+    if (!*cfg.client_name) cfg.client_name = AP2_DEFAULT_CLIENT_NAME;
+    if (!client_name_valid(cfg.client_name)) {
+        fprintf(stderr, "--client-name takes at most %d bytes and no control characters\n",
+                CLIENT_NAME_MAX);
         return 1;
     }
 
