@@ -139,6 +139,16 @@ enum mrp_ext_field {
 #define MRP_CMD_NEXT_TRACK         5
 #define MRP_CMD_PREVIOUS_TRACK     6
 
+/* MediaRemote shuffle and repeat modes (pyatv protobuf/Common.proto
+ * ShuffleMode, RepeatMode; 0 is unknown): advertised in the /command
+ * supported-commands list, and asked for by a receiver's tap. */
+#define MRP_SHUFFLE_MODE_OFF       1
+#define MRP_SHUFFLE_MODE_ALBUMS    2
+#define MRP_SHUFFLE_MODE_SONGS     3
+#define MRP_REPEAT_MODE_OFF        1
+#define MRP_REPEAT_MODE_ONE        2
+#define MRP_REPEAT_MODE_ALL        3
+
 /* Apple epoch (CFAbsoluteTime): seconds between 1970-01-01 and 2001-01-01.
  * MRP timestamps are doubles on this timebase. */
 #define MRP_APPLE_EPOCH_OFFSET 978307200.0
@@ -162,7 +172,9 @@ struct ap2_mrp_ctx {
     char device_uuid[37];     /* stable UUID derived from dacp_id */
     ap2_remote_command_cb_t remote_command_cb;
     void *remote_command_userdata;
-    ap2_remote_controls_t controls;   /* transport commands advertised */
+    ap2_remote_controls_t controls;   /* commands advertised */
+    bool shuffle;                     /* shuffle state advertised */
+    ap2_remote_repeat_t repeat;       /* repeat mode advertised */
 
     /* Channel crypto. The event and DataStream keys derive from the pairing
      * secret of the RTSP session they belong to: 32 bytes after pair-verify,
@@ -1146,11 +1158,23 @@ void ap2_mrp_set_controls(struct ap2_mrp_ctx *m, ap2_remote_controls_t controls)
     m->controls = controls & AP2_REMOTE_CONTROLS_ALL;
 }
 
+void ap2_mrp_set_shuffle(struct ap2_mrp_ctx *m, bool enabled)
+{
+    if (!m) return;
+    m->shuffle = enabled;
+}
+
+void ap2_mrp_set_repeat(struct ap2_mrp_ctx *m, ap2_remote_repeat_t mode)
+{
+    if (!m) return;
+    m->repeat = mode;
+}
+
 static void mrp_emit_remote_command(
-    struct ap2_mrp_ctx *m, ap2_remote_command_t command, int64_t value_ms)
+    struct ap2_mrp_ctx *m, ap2_remote_command_t command, int64_t value)
 {
     if (m->remote_command_cb)
-        m->remote_command_cb(command, value_ms, m->remote_command_userdata);
+        m->remote_command_cb(command, value, m->remote_command_userdata);
 }
 
 /* The key a set-position ("spos") command carries its target under, in seconds
@@ -1170,6 +1194,12 @@ static void mrp_emit_remote_command(
  * seconds as a real. Confirmed on a HomePod (AudioAccessory11,1, audioOS
  * 27.2.1) and an Apple TV 4K (AppleTV18,1, tvOS 27.2.1), both asked by Siri. */
 #define MRP_SKIP_INTERVAL_KEY "kMRMediaRemoteOptionSkipInterval"
+
+/* The keys a shuffle or repeat command carries the mode it asks for under, as
+ * an integer (MRP_SHUFFLE_MODE_*, MRP_REPEAT_MODE_*). Confirmed on an Apple TV
+ * 4K (AppleTV18,1, tvOS 27.2.1). */
+#define MRP_SHUFFLE_MODE_KEY "kMRMediaRemoteOptionShuffleMode"
+#define MRP_REPEAT_MODE_KEY  "kMRMediaRemoteOptionRepeatMode"
 
 /* Write the leading bytes of `body` that fit `hex` (2 characters each, plus the
  * terminator) as hex; returns how many bytes were written. */
@@ -1196,11 +1226,60 @@ static void mrp_warn_unusable_command(const char *problem,
              body_len > shown ? "..." : "");
 }
 
+/* A shuffle or repeat tap carries no value: it names its command only by its
+ * MRMediaRemoteCommand number, as a string under "modernMediaRemoteCommand"
+ * (26 shuffle, 25 repeat), next to the mode it asks for. Other commands named
+ * that way are not reported. */
+static bool mrp_parse_mode_command(const uint8_t *body, int body_len,
+                                   ap2_remote_command_t *command,
+                                   int64_t *command_value)
+{
+    char modern[16];
+    if (!ap2_bplist_get_root_string(body, (size_t)body_len,
+                                    "modernMediaRemoteCommand",
+                                    modern, sizeof(modern)))
+        return false;
+
+    double mode = 0;
+    if (strcmp(modern, "26") == 0) {
+        bool found = ap2_bplist_find_number(body, (size_t)body_len,
+                                            MRP_SHUFFLE_MODE_KEY, &mode);
+        if (found && mode == MRP_SHUFFLE_MODE_OFF)
+            *command_value = 0;
+        else if (found && (mode == MRP_SHUFFLE_MODE_ALBUMS ||
+                           mode == MRP_SHUFFLE_MODE_SONGS))
+            *command_value = 1;
+        else {
+            mrp_warn_unusable_command("shuffle command without a usable mode",
+                                      body, body_len);
+            return false;
+        }
+        *command = AP2_REMOTE_COMMAND_SHUFFLE;
+    } else if (strcmp(modern, "25") == 0) {
+        bool found = ap2_bplist_find_number(body, (size_t)body_len,
+                                            MRP_REPEAT_MODE_KEY, &mode);
+        if (found && mode == MRP_REPEAT_MODE_OFF)
+            *command_value = AP2_REMOTE_REPEAT_OFF;
+        else if (found && mode == MRP_REPEAT_MODE_ONE)
+            *command_value = AP2_REMOTE_REPEAT_ONE;
+        else if (found && mode == MRP_REPEAT_MODE_ALL)
+            *command_value = AP2_REMOTE_REPEAT_ALL;
+        else {
+            mrp_warn_unusable_command("repeat command without a usable mode",
+                                      body, body_len);
+            return false;
+        }
+        *command = AP2_REMOTE_COMMAND_REPEAT;
+    } else
+        return false;
+    return true;
+}
+
 static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
                                      ap2_remote_command_t *command,
-                                     int64_t *value_ms)
+                                     int64_t *command_value)
 {
-    *value_ms = -1;
+    *command_value = -1;
     if (!body || body_len < 8 || !command ||
         memcmp(body, "bplist00", 8) != 0)
         return false;
@@ -1209,10 +1288,11 @@ static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
     char value[64];
     if (!ap2_bplist_get_root_string(
             body, (size_t)body_len, "type", type, sizeof(type)) ||
-        strcmp(type, "sendMediaRemoteCommand") != 0 ||
-        !ap2_bplist_get_root_string(
-            body, (size_t)body_len, "value", value, sizeof(value)))
+        strcmp(type, "sendMediaRemoteCommand") != 0)
         return false;
+    if (!ap2_bplist_get_root_string(
+            body, (size_t)body_len, "value", value, sizeof(value)))
+        value[0] = '\0';
 
     if (strcmp(value, "play") == 0)
         *command = AP2_REMOTE_COMMAND_PLAY;
@@ -1239,7 +1319,7 @@ static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
             return false;
         }
         *command = AP2_REMOTE_COMMAND_SEEK;
-        *value_ms = (int64_t)(seconds * 1000.0 + 0.5);
+        *command_value = (int64_t)(seconds * 1000.0 + 0.5);
     } else if (strcmp(value, "skpf") == 0 || strcmp(value, "skpb") == 0) {
         /* Siri on the receiver: skip forward or back by an interval. */
         double seconds = -1;
@@ -1253,9 +1333,10 @@ static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
         }
         int64_t interval_ms = (int64_t)(seconds * 1000.0 + 0.5);
         *command = AP2_REMOTE_COMMAND_SKIP;
-        *value_ms = strcmp(value, "skpb") == 0 ? -interval_ms : interval_ms;
+        *command_value =
+            strcmp(value, "skpb") == 0 ? -interval_ms : interval_ms;
     } else
-        return false;
+        return mrp_parse_mode_command(body, body_len, command, command_value);
     return true;
 }
 
@@ -1272,18 +1353,31 @@ static void mrp_log_event_command_body(const char *header,
     if (body_len >= 8 && memcmp(body, "bplist00", 8) == 0) {
         char type[256];
         char value[256];
+        char modern[256];
         char safe_type[MRP_EVENT_LOG_TEXT_MAX + 1] = "";
         char safe_value[MRP_EVENT_LOG_TEXT_MAX + 1] = "";
+        char safe_modern[MRP_EVENT_LOG_TEXT_MAX + 1] = "";
         if (ap2_bplist_get_root_string(
                 body, (size_t)body_len, "type", type, sizeof(type)))
             mrp_event_log_text(safe_type, type);
         if (ap2_bplist_get_root_string(
                 body, (size_t)body_len, "value", value, sizeof(value)))
             mrp_event_log_text(safe_value, value);
+        if (ap2_bplist_get_root_string(
+                body, (size_t)body_len, "modernMediaRemoteCommand",
+                modern, sizeof(modern)))
+            mrp_event_log_text(safe_modern, modern);
         if (safe_type[0] && safe_value[0]) {
             LOG_DEBUG("[MRP] event command content_type=%s content_length=%d "
                       "type=%s value=%s",
                       safe_content_type, body_len, safe_type, safe_value);
+            return;
+        }
+        /* A shuffle or repeat tap names its command by number only. */
+        if (safe_type[0] && safe_modern[0]) {
+            LOG_DEBUG("[MRP] event command content_type=%s content_length=%d "
+                      "type=%s modern=%s",
+                      safe_content_type, body_len, safe_type, safe_modern);
             return;
         }
     }
@@ -1361,13 +1455,13 @@ static bool mrp_process_event_requests(struct ap2_mrp_ctx *m)
                           strcasecmp(method, "POST") == 0 &&
                           strcmp(path, "/command") == 0;
         ap2_remote_command_t remote_command = AP2_REMOTE_COMMAND_PLAY;
-        int64_t remote_value_ms = -1;
+        int64_t remote_value = -1;
         bool have_remote_command = false;
         if (is_command) {
             const uint8_t *body = m->event_plain + off + header_len;
             have_remote_command =
                 mrp_parse_remote_command(body, content_len, &remote_command,
-                                         &remote_value_ms);
+                                         &remote_value);
             if (*loglevel >= lDEBUG)
                 mrp_log_event_command_body(header, body, content_len);
         }
@@ -1397,7 +1491,7 @@ static bool mrp_process_event_requests(struct ap2_mrp_ctx *m)
             mrp_event_send_response(
                 m, (const uint8_t *)response, response_len);
         if (have_remote_command)
-            mrp_emit_remote_command(m, remote_command, remote_value_ms);
+            mrp_emit_remote_command(m, remote_command, remote_value);
         if (!response_ok) {
             LOG_ERROR("[MRP] event response send failed");
             return false;
@@ -2149,18 +2243,44 @@ static ap2_pl_node *mrp_cmd_info_blob(int cmd, bool enabled, ap2_pl_node *option
     return data;
 }
 
+/* MediaRemote's number for a repeat mode. */
+static int mrp_repeat_mode(ap2_remote_repeat_t mode)
+{
+    switch (mode) {
+    case AP2_REMOTE_REPEAT_ONE: return MRP_REPEAT_MODE_ONE;
+    case AP2_REMOTE_REPEAT_ALL: return MRP_REPEAT_MODE_ALL;
+    case AP2_REMOTE_REPEAT_OFF: break;
+    }
+    return MRP_REPEAT_MODE_OFF;
+}
+
 bool ap2_mrp_build_supportedcommands_command(struct ap2_mrp_ctx *m,
                                              uint8_t **out, int *out_len)
 {
     if (!m || !out || !out_len) return false;
     /* Command list, options and MRMediaRemoteCommand numbering captured from a
      * real iPhone sender (DESIGN.md §8), in its order, holding only the
-     * commands the caller acts on (its controls). Shuffle and repeat are left
-     * out, as nothing acts on them. Note this is MRMediaRemoteCommand
-     * numbering (Play=0, Pause=1, ...), distinct from the pyatv protobuf
-     * Command enum used in the type-130 SET_STATE path. */
+     * commands the caller acts on (its controls). Shuffle and repeat carry
+     * the modes the caller set. Note this is MRMediaRemoteCommand numbering
+     * (Play=0, Pause=1, ...), distinct from the pyatv protobuf Command enum
+     * used in the type-130 SET_STATE path. */
     ap2_remote_controls_t controls = m->controls;
     ap2_pl_node *arr = ap2_pl_array();
+
+    if (controls & AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SHUFFLE)) {
+        ap2_pl_node *o26 = ap2_pl_dict();
+        ap2_pl_dict_set(o26, "kMRMediaRemoteCommandInfoShuffleMode",
+                        ap2_pl_int(m->shuffle ? MRP_SHUFFLE_MODE_SONGS
+                                              : MRP_SHUFFLE_MODE_OFF));
+        ap2_pl_array_append(arr, mrp_cmd_info_blob(26, true, o26));
+    }
+
+    if (controls & AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_REPEAT)) {
+        ap2_pl_node *o25 = ap2_pl_dict();
+        ap2_pl_dict_set(o25, "kMRMediaRemoteCommandInfoRepeatMode",
+                        ap2_pl_int(mrp_repeat_mode(m->repeat)));
+        ap2_pl_array_append(arr, mrp_cmd_info_blob(25, true, o25));
+    }
 
     if (controls & AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SEEK)) {
         /* Seek, controllable by scrubbing (false in the capture): without it

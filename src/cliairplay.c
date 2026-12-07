@@ -524,17 +524,22 @@ static uint64_t g_pend_replace_tail_bytes = 0;
 static uint64_t g_pend_replace_written_bytes = 0;
 
 static void remote_command_event(
-    ap2_remote_command_t command, int64_t value_ms, void *userdata)
+    ap2_remote_command_t command, int64_t value, void *userdata)
 {
     (void)userdata;
     const char *name = ap2_remote_command_name(command);
     if (!name) return;
     if (command == AP2_REMOTE_COMMAND_SEEK)
         printf("[EVENT] remote command=%s position_ms=%" PRId64 "\n",
-               name, value_ms);
+               name, value);
     else if (command == AP2_REMOTE_COMMAND_SKIP)
         printf("[EVENT] remote command=%s interval_ms=%" PRId64 "\n",
-               name, value_ms);
+               name, value);
+    else if (command == AP2_REMOTE_COMMAND_SHUFFLE)
+        printf("[EVENT] remote command=%s enabled=%d\n", name, (int)value);
+    else if (command == AP2_REMOTE_COMMAND_REPEAT)
+        printf("[EVENT] remote command=%s mode=%s\n", name,
+               ap2_remote_repeat_name((ap2_remote_repeat_t)value));
     else
         printf("[EVENT] remote command=%s\n", name);
     fflush(stdout);
@@ -906,6 +911,20 @@ static void handle_command(const char *key, const char *value, cli_config_t *cfg
             LOG_WARN("CONTROLS=%s names a command that cannot be offered", value);
         if (cfg->protocol == PROTO_AIRPLAY2 && g_ap2cl)
             mrp_status_report(ap2cl_set_controls(g_ap2cl, controls));
+    } else if (strcmp(key, "SHUFFLE") == 0) {
+        bool enabled = false;
+        if (!ap2_remote_shuffle_parse(value, &enabled)) {
+            LOG_WARN("Ignoring SHUFFLE=%s: not 0 or 1", value);
+        } else if (cfg->protocol == PROTO_AIRPLAY2 && g_ap2cl) {
+            mrp_status_report(ap2cl_set_shuffle(g_ap2cl, enabled));
+        }
+    } else if (strcmp(key, "REPEAT") == 0) {
+        ap2_remote_repeat_t mode = AP2_REMOTE_REPEAT_OFF;
+        if (!ap2_remote_repeat_parse(value, &mode)) {
+            LOG_WARN("Ignoring REPEAT=%s: not off, one or all", value);
+        } else if (cfg->protocol == PROTO_AIRPLAY2 && g_ap2cl) {
+            mrp_status_report(ap2cl_set_repeat(g_ap2cl, mode));
+        }
     } else if (strcmp(key, "VOLUME") == 0) {
         int vol = atoi(value);
         LOG_INFO("Setting volume to: %d", vol);
