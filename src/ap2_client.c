@@ -282,7 +282,9 @@ struct ap2cl_s {
     bool mrp_extended_registered;
     bool mrp_progress_push_full;  /* receiver rejected the "update" policy;
                                      timeline pushes use the full replace */
-    ap2_remote_controls_t mrp_controls;  /* advertised transport commands */
+    ap2_remote_controls_t mrp_controls;  /* advertised commands */
+    bool mrp_shuffle;                    /* advertised shuffle state */
+    ap2_remote_repeat_t mrp_repeat;      /* advertised repeat mode */
     int mrp_last_playback_state;
     /* Identity of the last metadata bundle that fully delivered (DMAP, and
      * the MRP push where active): a byte-identical repeat is skipped end to
@@ -472,11 +474,11 @@ static void ap2_clock_poller_ensure(struct ap2cl_s *p);
 static uint64_t ap2_ntp_to_unix_ms(uint64_t ntp);
 
 static void ap2_remote_command_received(
-    ap2_remote_command_t command, int64_t value_ms, void *userdata)
+    ap2_remote_command_t command, int64_t value, void *userdata)
 {
     struct ap2cl_s *p = userdata;
     if (p && p->remote_command_cb)
-        p->remote_command_cb(command, value_ms, p->remote_command_userdata);
+        p->remote_command_cb(command, value, p->remote_command_userdata);
 }
 
 /* ---- Environment toggles ---- */
@@ -1809,6 +1811,8 @@ static void ap2_native_setup_mrp(struct ap2cl_s *p)
     ap2_mrp_set_remote_command_callback(
         p->mrp, ap2_remote_command_received, p);
     ap2_mrp_set_controls(p->mrp, p->mrp_controls);
+    ap2_mrp_set_shuffle(p->mrp, p->mrp_shuffle);
+    ap2_mrp_set_repeat(p->mrp, p->mrp_repeat);
     if (!ap2_mrp_attach_events(p->mrp, p->events_sock)) {
         LOG_WARN("[MRP] event-channel attach failed; degrading to no-MRP");
         ap2_mrp_destroy(p->mrp);
@@ -5446,6 +5450,8 @@ static void ap2_mrp_ready(struct ap2cl_s *p)
     ap2_mrp_set_remote_command_callback(
         p->mrp, ap2_remote_command_received, p);
     ap2_mrp_set_controls(p->mrp, p->mrp_controls);
+    ap2_mrp_set_shuffle(p->mrp, p->mrp_shuffle);
+    ap2_mrp_set_repeat(p->mrp, p->mrp_repeat);
     if (!ap2_mrp_attach_events(p->mrp, p->events_sock)) {
         LOG_WARN("[MRP] event-channel attach failed; MediaRemote disabled");
         ap2_mrp_destroy(p->mrp);
@@ -5753,6 +5759,23 @@ int ap2cl_mrp_register(struct ap2cl_s *p)
     return status;
 }
 
+/* Send the supported-commands list after a change of what it carries. Caller
+ * holds mrp_publish_lock. Returns the HTTP status, or -1 when nothing was
+ * sent. */
+static int ap2_mrp_post_supported_commands(struct ap2cl_s *p)
+{
+    /* The first now-playing push carries the list; once the receiver holds
+     * it, a change is sent on its own, as an Apple sender does. A change the
+     * receiver did not take goes out again with the next now-playing push. */
+    if (!p->mrp_extended_registered || p->sock_fd < 0) return -1;
+    int status = ap2_mrp_post_command(
+        p, ap2_mrp_build_supportedcommands_command,
+        "[MRP] /command updateMRSupportedCommands");
+    if (!ap2_mrp_status_ok(status))
+        p->mrp_extended_registered = false;
+    return status;
+}
+
 int ap2cl_set_controls(struct ap2cl_s *p, ap2_remote_controls_t controls)
 {
     if (!p) return -1;
@@ -5763,16 +5786,41 @@ int ap2cl_set_controls(struct ap2cl_s *p, ap2_remote_controls_t controls)
     p->mrp_controls = controls;
     if (p->mrp) ap2_mrp_set_controls(p->mrp, controls);
     pthread_mutex_unlock(&p->mrp_lock);
-    /* The first now-playing push carries the list; once the receiver holds
-     * it, a change is sent on its own, as an Apple sender does. A change the
-     * receiver did not take goes out again with the next now-playing push. */
-    if (changed && p->mrp_extended_registered && p->sock_fd >= 0) {
-        status = ap2_mrp_post_command(
-            p, ap2_mrp_build_supportedcommands_command,
-            "[MRP] /command updateMRSupportedCommands");
-        if (!ap2_mrp_status_ok(status))
-            p->mrp_extended_registered = false;
-    }
+    if (changed) status = ap2_mrp_post_supported_commands(p);
+    pthread_mutex_unlock(&p->mrp_publish_lock);
+    return status;
+}
+
+int ap2cl_set_shuffle(struct ap2cl_s *p, bool enabled)
+{
+    if (!p) return -1;
+    int status = -1;
+    pthread_mutex_lock(&p->mrp_publish_lock);
+    pthread_mutex_lock(&p->mrp_lock);
+    bool changed = p->mrp_shuffle != enabled &&
+                   (p->mrp_controls &
+                    AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SHUFFLE));
+    p->mrp_shuffle = enabled;
+    if (p->mrp) ap2_mrp_set_shuffle(p->mrp, enabled);
+    pthread_mutex_unlock(&p->mrp_lock);
+    if (changed) status = ap2_mrp_post_supported_commands(p);
+    pthread_mutex_unlock(&p->mrp_publish_lock);
+    return status;
+}
+
+int ap2cl_set_repeat(struct ap2cl_s *p, ap2_remote_repeat_t mode)
+{
+    if (!p) return -1;
+    int status = -1;
+    pthread_mutex_lock(&p->mrp_publish_lock);
+    pthread_mutex_lock(&p->mrp_lock);
+    bool changed = p->mrp_repeat != mode &&
+                   (p->mrp_controls &
+                    AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_REPEAT));
+    p->mrp_repeat = mode;
+    if (p->mrp) ap2_mrp_set_repeat(p->mrp, mode);
+    pthread_mutex_unlock(&p->mrp_lock);
+    if (changed) status = ap2_mrp_post_supported_commands(p);
     pthread_mutex_unlock(&p->mrp_publish_lock);
     return status;
 }

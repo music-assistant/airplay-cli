@@ -20,7 +20,7 @@
 
 struct command_capture {
     ap2_remote_command_t commands[16];
-    int64_t values_ms[16];
+    int64_t values[16];
     int count;
 };
 
@@ -28,11 +28,11 @@ static log_level test_log_level = lSILENCE;
 log_level *loglevel = &test_log_level;
 
 static void capture_remote_command(
-    ap2_remote_command_t command, int64_t value_ms, void *userdata)
+    ap2_remote_command_t command, int64_t value, void *userdata)
 {
     struct command_capture *capture = userdata;
     assert(capture && capture->count < 16);
-    capture->values_ms[capture->count] = value_ms;
+    capture->values[capture->count] = value;
     capture->commands[capture->count++] = command;
 }
 
@@ -264,6 +264,50 @@ static int build_param_command_body(const char *value, const char *param_key,
     return body_len;
 }
 
+/* The body of a command named by its MRMediaRemoteCommand number (`modern`),
+ * shaped like the shuffle ("26") and repeat ("25") taps of an Apple TV 4K
+ * (AppleTV18,1, tvOS 27.2.1): no value unless one is given, and the mode
+ * under `mode_key` next to the other options of the tap. The mode node is
+ * taken over, or none is sent when it is NULL. Returns the body length; the
+ * caller frees `*body`. */
+static int build_modern_command_body(const char *value, const char *modern,
+                                     const char *mode_key, ap2_pl_node *mode,
+                                     uint8_t **body)
+{
+    bool shuffle = strcmp(modern, "26") == 0;
+    ap2_pl_node *params = ap2_pl_dict();
+    if (mode_key && mode) ap2_pl_dict_set(params, mode_key, mode);
+    if (shuffle) {
+        ap2_pl_dict_set(params,
+                        "kMRMediaRemoteCommandInfoPreservesShuffleModeKey",
+                        ap2_pl_bool(true));
+        ap2_pl_dict_set(params, "kMRMediaRemoteOptionDirectUserInteraction",
+                        ap2_pl_bool(true));
+    }
+    ap2_pl_dict_set(params, "kMRMediaRemoteOptionSendOptionsNumber",
+                    ap2_pl_int(0));
+    ap2_pl_dict_set(params, "kMRMediaRemoteOptionCommandID",
+                    ap2_pl_string(shuffle
+                                      ? "9527E9FA-101D-4348-B738-6F45C1FDEE06"
+                                      : "E8A7ACD7-C48E-4900-80FF-8C286852AF4D"));
+    ap2_pl_dict_set(params, "kMRMediaRemoteOptionAssistantCommandSendTimestamp",
+                    ap2_pl_real(shuffle ? 818325394.262826 : 818325514.888825));
+    ap2_pl_dict_set(params, "kMRMediaRemoteOptionSenderID",
+                    ap2_pl_string("SenderDevice = <Apple TV>, "
+                                  "SenderBundleIdentifier = "
+                                  "<com.apple.TVMusic>, SenderPID = <15116>"));
+    ap2_pl_node *root = ap2_pl_dict();
+    ap2_pl_dict_set(root, "type", ap2_pl_string("sendMediaRemoteCommand"));
+    if (value) ap2_pl_dict_set(root, "value", ap2_pl_string(value));
+    ap2_pl_dict_set(root, "modernMediaRemoteCommand", ap2_pl_string(modern));
+    ap2_pl_dict_set(root, "params", params);
+    *body = NULL;
+    int body_len = ap2_pl_serialize(root, body);
+    ap2_pl_free(root);
+    assert(body_len > 0 && *body);
+    return body_len;
+}
+
 static void send_request(int fd, const uint8_t key[KEY_SIZE],
                          uint64_t counter, int cseq, const char *value)
 {
@@ -473,7 +517,7 @@ static void test_seek_command(const uint8_t secret[KEY_SIZE])
         } else {
             assert(capture.count == 1);
             assert(capture.commands[0] == AP2_REMOTE_COMMAND_SEEK);
-            assert(capture.values_ms[0] == cases[i].expected_ms);
+            assert(capture.values[0] == cases[i].expected_ms);
         }
     }
     assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_SEEK), "seek") == 0);
@@ -562,7 +606,7 @@ static void test_seek_raw_real(const uint8_t secret[KEY_SIZE])
                                                    NULL, 0);
     assert(capture.count == 1);
     assert(capture.commands[0] == AP2_REMOTE_COMMAND_SEEK);
-    assert(capture.values_ms[0] == 83250);
+    assert(capture.values[0] == 83250);
 
     /* The first 4 bytes of an 8-byte real (83.25) with the rest missing; read
      * past the end, the object table would complete it into a valid position. */
@@ -615,7 +659,7 @@ static void test_skip_command(const uint8_t secret[KEY_SIZE])
         } else {
             assert(capture.count == 1);
             assert(capture.commands[0] == AP2_REMOTE_COMMAND_SKIP);
-            assert(capture.values_ms[0] == cases[i].expected_ms);
+            assert(capture.values[0] == cases[i].expected_ms);
         }
     }
     assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_SKIP), "skip") == 0);
@@ -631,13 +675,89 @@ static void test_stop_command(const uint8_t secret[KEY_SIZE])
     free(body);
     assert(capture.count == 1);
     assert(capture.commands[0] == AP2_REMOTE_COMMAND_STOP);
-    assert(capture.values_ms[0] == -1);
+    assert(capture.values[0] == -1);
     assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_STOP), "stop") == 0);
 }
 
+static ap2_pl_node *mode_1(void) { return ap2_pl_int(1); }
+static ap2_pl_node *mode_2(void) { return ap2_pl_int(2); }
+static ap2_pl_node *mode_3(void) { return ap2_pl_int(3); }
+static ap2_pl_node *mode_string(void) { return ap2_pl_string("3"); }
+/* 3 in its low 32 bits, so a truncated read would take it for a mode. */
+static ap2_pl_node *mode_huge(void) { return ap2_pl_int(0x100000003LL); }
+
+/* A shuffle or repeat tap carries no value: its command is the
+ * MRMediaRemoteCommand number, and the mode it asks for an option. Shuffle by
+ * songs (3) or albums (2) is reported as on, off (1) as off; repeat as the
+ * mode asked for. One without a usable mode (unknown, missing, not a number,
+ * out of range) is ignored with a warning. */
+static void test_mode_commands(const uint8_t secret[KEY_SIZE])
+{
+    static const struct {
+        const char *modern;
+        ap2_pl_node *(*make)(void);
+        int64_t expected; /* -1: the command is ignored */
+    } cases[] = {
+        {"26", mode_3, 1},
+        {"26", mode_1, 0},
+        {"26", mode_2, 1},
+        {"26", seek_zero, -1},
+        {"26", seek_none, -1},
+        {"26", mode_string, -1},
+        {"26", mode_huge, -1},
+        {"25", mode_3, AP2_REMOTE_REPEAT_ALL},
+        {"25", mode_2, AP2_REMOTE_REPEAT_ONE},
+        {"25", mode_1, AP2_REMOTE_REPEAT_OFF},
+        {"25", seek_zero, -1},
+        {"25", seek_none, -1},
+        {"25", mode_string, -1},
+        {"25", mode_huge, -1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool shuffle = strcmp(cases[i].modern, "26") == 0;
+        uint8_t *body = NULL;
+        int body_len = build_modern_command_body(
+            NULL, cases[i].modern,
+            shuffle ? "kMRMediaRemoteOptionShuffleMode"
+                    : "kMRMediaRemoteOptionRepeatMode",
+            cases[i].make(), &body);
+        char logs[8192];
+        struct command_capture capture = run_seek_body(secret, body, body_len,
+                                                       logs, sizeof(logs));
+        free(body);
+        if (cases[i].expected < 0) {
+            assert(capture.count == 0);
+            assert(strstr(logs, shuffle
+                                    ? "shuffle command without a usable mode"
+                                    : "repeat command without a usable mode"));
+        } else {
+            assert(capture.count == 1);
+            assert(capture.commands[0] == (shuffle
+                                               ? AP2_REMOTE_COMMAND_SHUFFLE
+                                               : AP2_REMOTE_COMMAND_REPEAT));
+            assert(capture.values[0] == cases[i].expected);
+            assert(!strstr(logs, "without a usable mode"));
+        }
+    }
+    assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_SHUFFLE),
+                  "shuffle") == 0);
+    assert(strcmp(ap2_remote_command_name(AP2_REMOTE_COMMAND_REPEAT),
+                  "repeat") == 0);
+
+    /* A command with a value is read by it, also when it names its number. */
+    uint8_t *body = NULL;
+    int body_len = build_modern_command_body("paus", "1", NULL, NULL, &body);
+    struct command_capture capture = run_seek_body(secret, body, body_len,
+                                                   NULL, 0);
+    free(body);
+    assert(capture.count == 1);
+    assert(capture.commands[0] == AP2_REMOTE_COMMAND_PAUSE);
+    assert(capture.values[0] == -1);
+}
+
 /* CONTROLS= names the commands a caller acts on, with the names the events
- * carry. A name that cannot be offered (shuffle, a skip, a toggle, a typo) is
- * reported while the others still count. */
+ * carry. A name that cannot be offered (a skip, a toggle, a typo) is reported
+ * while the others still count. */
 static void test_controls_parse(void)
 {
     static const ap2_remote_controls_t play =
@@ -646,17 +766,23 @@ static void test_controls_parse(void)
         AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_PAUSE);
     static const ap2_remote_controls_t stop =
         AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_STOP);
+    static const ap2_remote_controls_t shuffle =
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SHUFFLE);
+    static const ap2_remote_controls_t repeat =
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_REPEAT);
     static const struct {
         const char *list;
         ap2_remote_controls_t expected;
         bool all_known;
     } cases[] = {
-        {"play,pause,stop,next,previous,seek", AP2_REMOTE_CONTROLS_ALL, true},
+        {"play,pause,stop,next,previous,seek,shuffle,repeat",
+         AP2_REMOTE_CONTROLS_ALL, true},
         {"play,pause,next,previous,seek", AP2_REMOTE_CONTROLS_DEFAULT, true},
         {"play,stop", play | stop, true},
         {"", 0, true},
         {"play,,pause,", play | pause, true},
-        {"play,shuffle", play, false},
+        {"play,shuffle", play | shuffle, true},
+        {"shuffle,repeat", shuffle | repeat, true},
         {"skip,play_pause", 0, false},
         {"pla,playx", 0, false},
     };
@@ -665,6 +791,40 @@ static void test_controls_parse(void)
         assert(ap2_remote_controls_parse(cases[i].list, &controls) ==
                cases[i].all_known);
         assert(controls == cases[i].expected);
+    }
+}
+
+/* SHUFFLE= takes 1 or 0, REPEAT= a mode by the name its event carries;
+ * anything else is refused and leaves the result as it was. */
+static void test_mode_parse(void)
+{
+    bool enabled = true;
+    assert(ap2_remote_shuffle_parse("0", &enabled) && !enabled);
+    assert(ap2_remote_shuffle_parse("1", &enabled) && enabled);
+    static const char *bad_shuffle[] = {"", "2", "-1", "01", "1 ", "on", NULL};
+    for (size_t i = 0; i < sizeof(bad_shuffle) / sizeof(bad_shuffle[0]); i++) {
+        assert(!ap2_remote_shuffle_parse(bad_shuffle[i], &enabled));
+        assert(enabled);
+    }
+
+    static const struct {
+        const char *name;
+        ap2_remote_repeat_t mode;
+    } repeat[] = {
+        {"off", AP2_REMOTE_REPEAT_OFF},
+        {"one", AP2_REMOTE_REPEAT_ONE},
+        {"all", AP2_REMOTE_REPEAT_ALL},
+    };
+    ap2_remote_repeat_t mode = AP2_REMOTE_REPEAT_ALL;
+    for (size_t i = 0; i < sizeof(repeat) / sizeof(repeat[0]); i++) {
+        assert(ap2_remote_repeat_parse(repeat[i].name, &mode));
+        assert(mode == repeat[i].mode);
+        assert(strcmp(ap2_remote_repeat_name(mode), repeat[i].name) == 0);
+    }
+    static const char *bad_repeat[] = {"", "OFF", "al", "all ", "1", NULL};
+    for (size_t i = 0; i < sizeof(bad_repeat) / sizeof(bad_repeat[0]); i++) {
+        assert(!ap2_remote_repeat_parse(bad_repeat[i], &mode));
+        assert(mode == AP2_REMOTE_REPEAT_ALL);
     }
 }
 
@@ -744,7 +904,9 @@ int main(void)
     test_seek_raw_real(secret);
     test_skip_command(secret);
     test_stop_command(secret);
+    test_mode_commands(secret);
     test_controls_parse();
+    test_mode_parse();
 
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -825,20 +987,34 @@ int main(void)
     ap2_mrp_tick(mrp);
     read_response(sockets[1], sender_key, 10, 52);
 
+    uint8_t *shuffle_body = NULL;
+    int shuffle_body_len = build_modern_command_body(
+        NULL, "26", "kMRMediaRemoteOptionShuffleMode", ap2_pl_int(3),
+        &shuffle_body);
+    encrypted_len = build_event_request(
+        encrypted, sizeof(encrypted), receiver_key, 11, 53,
+        shuffle_body, shuffle_body_len);
+    free(shuffle_body);
+    assert(write(sockets[1], encrypted, (size_t)encrypted_len) == encrypted_len);
+    ap2_mrp_tick(mrp);
+    read_response(sockets[1], sender_key, 11, 53);
+
     static const ap2_remote_command_t expected_commands[] = {
         AP2_REMOTE_COMMAND_PLAY,
         AP2_REMOTE_COMMAND_PAUSE,
         AP2_REMOTE_COMMAND_PLAY_PAUSE,
         AP2_REMOTE_COMMAND_NEXT,
         AP2_REMOTE_COMMAND_PREVIOUS,
+        AP2_REMOTE_COMMAND_SHUFFLE,
     };
     static const char *expected_names[] = {
-        "play", "pause", "play_pause", "next", "previous",
+        "play", "pause", "play_pause", "next", "previous", "shuffle",
     };
-    assert(capture.count == 5);
+    static const int64_t expected_values[] = {-1, -1, -1, -1, -1, 1};
+    assert(capture.count == 6);
     for (int i = 0; i < capture.count; i++) {
         assert(capture.commands[i] == expected_commands[i]);
-        assert(capture.values_ms[i] == -1);
+        assert(capture.values[i] == expected_values[i]);
         assert(strcmp(
                    ap2_remote_command_name(capture.commands[i]),
                    expected_names[i]) == 0);
@@ -859,6 +1035,7 @@ int main(void)
     assert(strstr(logs, "type=sendMediaRemoteCommand value=plps"));
     assert(strstr(logs, "type=sendMediaRemoteCommand value=nitm"));
     assert(strstr(logs, "type=sendMediaRemoteCommand value=pitm"));
+    assert(strstr(logs, "type=sendMediaRemoteCommand modern=26"));
     assert(strstr(logs, "body parse failed"));
     assert(strstr(logs, "content_length=4 hex=74657374"));
 

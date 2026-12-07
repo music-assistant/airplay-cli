@@ -21,6 +21,7 @@
 #include "ap2_client.h"
 #include "ap2_hap.h"
 #include "ap2_io.h"
+#include "ap2_plist.h"
 #include "ap2_ptp.h"
 #include "cross_log.h"
 #include "host_clock.h"
@@ -2828,6 +2829,152 @@ static void test_mrp_controls_change(void)
     puts("ap2_client MRP controls change tests passed");
 }
 
+/* Whether a supported-commands list holds the enabled entry of shuffle (26)
+ * or repeat (25) advertising `mode`. */
+static bool request_has_mode(const command_peer_request_t *req, int command,
+                             int mode)
+{
+    ap2_pl_node *options = ap2_pl_dict();
+    ap2_pl_dict_set(options,
+                    command == 26 ? "kMRMediaRemoteCommandInfoShuffleMode"
+                                  : "kMRMediaRemoteCommandInfoRepeatMode",
+                    ap2_pl_int(mode));
+    ap2_pl_node *info = ap2_pl_dict();
+    ap2_pl_dict_set(info, "kCommandInfoCommandKey", ap2_pl_int(command));
+    ap2_pl_dict_set(info, "kCommandInfoEnabledKey", ap2_pl_bool(true));
+    ap2_pl_dict_set(info, "kCommandInfoOptionsKey", options);
+    uint8_t *expected = NULL;
+    int expected_len = ap2_pl_serialize(info, &expected);
+    ap2_pl_free(info);
+    bool found = expected_len > 0 &&
+                 bytes_contain(req->body, (size_t)req->body_len,
+                               expected, (size_t)expected_len);
+    free(expected);
+    return found;
+}
+
+/* The shuffle state and repeat mode ride the supported-commands list while
+ * those controls are offered: set before the first now-playing push, the
+ * first list carries them; a change after it is posted on its own and an
+ * unchanged one posts nothing; one the receiver rejects goes out again with
+ * the next now-playing push. A change while the control is not offered posts
+ * nothing and shows once it is offered again. */
+static void test_mrp_shuffle_repeat_change(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = sockets[1];
+    peer->expected_requests = 15;
+    peer->reject_request = 8;
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_command_peer, peer) == 0);
+
+    ap2_device_info_t device = {
+        .name = "mrp shuffle repeat test",
+        .address = "127.0.0.1",
+        .port = 7000,
+        .txt_records = "model=AppleTV11,1 features=0x4A7FDFD5,0x3C177FDE",
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+    ap2cl_test_set_splice(client, true);
+    assert(ap2cl_start(client, 0, NULL) == AP2_COMMIT_OK);
+    ap2cl_test_set_first_packet(client, false);
+    ap2cl_test_set_anchor_valid(client, true);
+
+    /* The test bypasses pairing, so hand the client a ready MRP context; the
+     * client owns it from here (ap2cl_destroy frees it). */
+    struct ap2_mrp_ctx *mrp = ap2_mrp_create(
+        "127.0.0.1", 7000, NULL, "0011223344556677", "modes sender",
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222", NULL, 0);
+    assert(mrp);
+    ap2cl_test_set_mrp(client, mrp);
+
+    /* Before the first now-playing push nothing is posted. */
+    ap2_remote_controls_t modes =
+        AP2_REMOTE_CONTROLS_DEFAULT |
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SHUFFLE) |
+        AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_REPEAT);
+    assert(ap2cl_set_controls(client, modes) == -1);
+    assert(ap2cl_set_shuffle(client, true) == -1);
+
+    /* First bundle: its list carries shuffle on and repeat off (requests
+     * 1-6). */
+    ap2_mrp_artwork_info_t info;
+    ap2_mrp_push_result_t push;
+    ap2_mrp_push_result_t art_push;
+    bool track_changed = false;
+    assert(ap2cl_set_metadata_ex(client, "Track One", "Artist", "Album", 180,
+                                 "item-1", NULL, NULL, 0, &track_changed,
+                                 &info, &push, &art_push));
+    assert(push.overall_status == 200);
+
+    /* A repeat change is posted on its own (request 7), the same mode again
+     * posts nothing; a shuffle change is rejected (request 8). */
+    assert(ap2cl_set_repeat(client, AP2_REMOTE_REPEAT_ONE) == 200);
+    assert(ap2cl_set_repeat(client, AP2_REMOTE_REPEAT_ONE) == -1);
+    assert(ap2cl_set_shuffle(client, false) == 500);
+
+    /* The next bundle carries the list again (requests 9-13). */
+    assert(ap2cl_set_metadata_ex(client, "Track Two", "Artist", "Album", 200,
+                                 "item-2", NULL, NULL, 0, &track_changed,
+                                 &info, &push, &art_push));
+    assert(push.overall_status == 200);
+
+    /* Without the controls (request 14), a change posts nothing... */
+    assert(ap2cl_set_controls(client, AP2_REMOTE_CONTROLS_DEFAULT) == 200);
+    assert(ap2cl_set_shuffle(client, true) == -1);
+    assert(ap2cl_set_repeat(client, AP2_REMOTE_REPEAT_ALL) == -1);
+
+    /* ...and shows once they are offered again (request 15). */
+    assert(ap2cl_set_controls(client, modes) == 200);
+
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    assert(peer->request_count == 15);
+    assert(request_has(&peer->requests[3], "updateMRSupportedCommands"));
+    assert(request_has_mode(&peer->requests[3], 26, 3));
+    assert(request_has_mode(&peer->requests[3], 25, 1));
+    assert(request_has(&peer->requests[6], "updateMRSupportedCommands"));
+    assert(request_has_mode(&peer->requests[6], 26, 3));
+    assert(request_has_mode(&peer->requests[6], 25, 2));
+    assert(request_has(&peer->requests[7], "updateMRSupportedCommands"));
+    assert(request_has_mode(&peer->requests[7], 26, 1));
+    assert(strcmp(peer->requests[8].method, "SET_PARAMETER") == 0);
+    assert(request_has(&peer->requests[9], "updateMRNowPlayingInfo"));
+    assert(request_has(&peer->requests[10], "updateMRSupportedCommands"));
+    assert(request_has_mode(&peer->requests[10], 26, 1));
+    assert(request_has_mode(&peer->requests[10], 25, 2));
+    assert(request_has(&peer->requests[11], "updateMRPlaybackState"));
+    assert(request_has(&peer->requests[12], "updateMRNowPlayingClient"));
+    assert(request_has(&peer->requests[13], "updateMRSupportedCommands"));
+    assert(!request_has(&peer->requests[13],
+                        "kMRMediaRemoteCommandInfoShuffleMode"));
+    assert(!request_has(&peer->requests[13],
+                        "kMRMediaRemoteCommandInfoRepeatMode"));
+    assert(request_has(&peer->requests[14], "updateMRSupportedCommands"));
+    assert(request_has_mode(&peer->requests[14], 26, 3));
+    assert(request_has_mode(&peer->requests[14], 25, 3));
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    free(peer);
+    puts("ap2_client MRP shuffle and repeat change tests passed");
+}
+
 /* An explicit --protocol airplay2 reaches the native flow on exactly the same
  * terms as auto, so an AirPlay-2-only receiver (no _raop service to fall back
  * on) is not routed into a RAOP-compatible flow it cannot answer. Only a real
@@ -4857,6 +5004,7 @@ int main(int argc, char **argv)
     test_mrp_identical_metadata_skip();
     test_mrp_artwork_push_status();
     test_mrp_controls_change();
+    test_mrp_shuffle_repeat_change();
     test_metadata_before_start_on_stream_timeline();
     test_native_volume();
     test_raopcl_metadata_before_first_frame_on_stream_timeline();

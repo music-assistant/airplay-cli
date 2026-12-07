@@ -1038,20 +1038,27 @@ Keep both JSON records with the corresponding
 **`updateMRSupportedCommands`** body:
 `{params:{mrSupportedCommandsFromSender:[<command-info>, ...]}}`, each element a
 serialized command-info bplist (`kCommandInfoCommandKey` / `EnabledKey` /
-`OptionsKey`, with scrub and skip-interval options). **The command
-identifiers use MRMediaRemoteCommand numbering, which is not pyatv's `Command`
-enum** — the two enumerations disagree, so the wire values here
-(0,1,2,3,4,5,8,9,10,11,17,18,24) are Apple's, not pyatv's.
+`OptionsKey`, with scrub, skip-interval and shuffle/repeat-mode options). **The
+command identifiers use MRMediaRemoteCommand numbering, which is not pyatv's
+`Command` enum** — the two enumerations disagree, so the wire values here
+(0,1,2,3,4,5,8,9,10,11,17,18,24,25,26) are Apple's, not pyatv's.
 
 The list is the one an iPhone sent while playing from the Spotify app, holding
-only the caller's controls (`CONTROLS=`): play (0), pause with the play/pause
-toggle (1, 2), stop (3), next (4), previous (5), and seek (24) with the skips
-(17, 18) and fast-forward/rewind (8-11), which move within the item as well.
-Until the caller names its controls, all but stop are offered. Shuffle and
-repeat (26, 25) are left out, as nothing acts on them. The first list goes out
-with the first now-playing push; a later change of controls is posted on its
-own, as an iPhone also posts the list several times in one session. One more
-change from the capture: seek (24) is advertised with
+only the caller's controls (`CONTROLS=`): shuffle (26), repeat (25), play (0),
+pause with the play/pause toggle (1, 2), stop (3), next (4), previous (5), and
+seek (24) with the skips (17, 18) and fast-forward/rewind (8-11), which move
+within the item as well. Until the caller names its controls, all but stop,
+shuffle and repeat are offered. Shuffle and repeat lead the list, enabled, as
+captured, each with the mode in force as its option:
+`kMRMediaRemoteCommandInfoShuffleMode` and
+`kMRMediaRemoteCommandInfoRepeatMode` (1 for both in the capture). Apple's
+mode numbers are pyatv's `Common.proto` ones: shuffle 0 unknown, 1 off, 2
+albums, 3 songs; repeat 0 unknown, 1 off, 2 one, 3 all. Shuffle on is
+advertised as songs (3). The caller sets the modes with `SHUFFLE=` and
+`REPEAT=`, off until set. The first list goes out with the first now-playing
+push; a later change of controls, or of a mode while its control is offered,
+is posted on its own, as an iPhone also posts the list several times in one
+session. One more change from the capture: seek (24) is advertised with
 `kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey` true instead of false.
 With false, the time bar on an iPhone's Control Center card for an Apple TV
 (tvOS 27.2) can be dragged, but no command reaches the sender and the bar stops
@@ -1074,11 +1081,35 @@ the caller has no fast-forward.
 What a receiver does with a shorter list (Apple TV, tvOS 27.2.1): its own Now
 Playing panel shows only the commands of the session's first list and does not
 follow a later change, while an iPhone's remote for it greys out what is left
-out and follows a change both ways. The Siri Remote's play/pause button sends
-`plps` whatever is offered. A stop button only shows for a live item
+out and follows a change both ways. On an Apple TV 4K (AppleTV18,1, tvOS
+27.2.1) the panel kept that first list also when an empty list was posted
+right before the change, after a new now-playing item, and with a new item
+followed by the list. The Siri Remote's play/pause button sends `plps`
+whatever is offered. A stop button only shows for a live item
 (`IsAlwaysLive`): on the Apple TV's panel always, on the iPhone only when stop
 is offered. Its tap arrives as `stop`, sent again about every 200 ms for as
 long as playback goes on.
+
+The shuffle and repeat buttons (Apple TV 4K AppleTV18,1, tvOS 27.2.1) show in
+the TV's Music app fullscreen player and on an iPhone's card for the TV, never
+on the TV's own Now Playing panel (top right). The Music player and the iPhone
+follow a list posted mid-session: left out, the buttons disappear from the
+player and grey out on the iPhone. A button only changes once the sender
+advertises the new mode, and a tap does not change the advertised mode: the
+caller answers it with `SHUFFLE=` or `REPEAT=`. A tap is a
+`sendMediaRemoteCommand` without a `value`: the root names the command only by
+its number, as a string under `modernMediaRemoteCommand` (`"26"` or `"25"`),
+and `params` carry the mode asked for as an integer under
+`kMRMediaRemoteOptionShuffleMode` or `kMRMediaRemoteOptionRepeatMode`. Turning
+shuffle on asked for 3, off for 1; successive repeat presses asked for 3, 2, 1.
+A tap is reported as
+`[EVENT] remote command=shuffle enabled=<0|1>` (2 and 3 are both on) or
+`[EVENT] remote command=repeat mode=<off|one|all>`; any other mode is dropped
+with a warning carrying the payload in hex. One repeat press arrives as four
+such commands about 105 ms apart, each with its own command ID and the same
+mode; each is reported, and the caller absorbs the repeats. A shuffle press
+arrives once. A repeat tap on the iPhone card reached the sender as nothing
+(one try).
 
 **Type-130 remote-control channel — off by default.** A dedicated
 length-prefixed protobuf data channel (ChaCha20-Poly1305 with HKDF-SHA512
@@ -1259,8 +1290,11 @@ deny-list entry, not a policy retreat.
   reported as `[EVENT] remote command=`, the `skpf`/`skpb` skip forward or
   back of Siri, reported as `[EVENT] remote command=skip interval_ms=<ms>`
   (negative for `skpb`) from its `kMRMediaRemoteOptionSkipInterval` seconds
-  (seen from a HomePod and an Apple TV), and the `spos` set-position of a
-  scrub, reported as `[EVENT] remote command=seek position_ms=<ms>` when its
+  (seen from a HomePod and an Apple TV), the shuffle and repeat taps of an
+  Apple TV, reported as `[EVENT] remote command=shuffle enabled=<0|1>` and
+  `[EVENT] remote command=repeat mode=<off|one|all>` (§8), and the `spos`
+  set-position of a scrub, reported as
+  `[EVENT] remote command=seek position_ms=<ms>` when its
   target is under `kMRMediaRemoteOptionPlaybackPosition` (seen from an Apple
   HomeView, Apple TV and HomePod) and is a finite, non-negative number of
   seconds up to 10^7; otherwise a warning logs the payload in hex), and
@@ -1448,7 +1482,7 @@ verbosity, never its stream.
 | `[STATUS] latency` | stdout | once after connect, AirPlay 2 route only |
 | `[STATUS] mrp path=channel` | stdout | once after connect, only when type-130 is enabled (§8) |
 | `[STATUS] mrp path=command` | stdout | on each change of the `/command` HTTP status |
-| `[EVENT] remote command=` | stdout | device-originated remote-control press; a scrub carries `position_ms=`, a skip `interval_ms=` (negative skips back) |
+| `[EVENT] remote command=` | stdout | device-originated remote-control press; a scrub carries `position_ms=`, a skip `interval_ms=` (negative skips back), a shuffle `enabled=` (`0` or `1`), a repeat `mode=` (`off`, `one` or `all`) |
 | `[STATUS] connected` | stderr | once, when the session is up |
 | `[STATUS] clock_ready` | stderr | after `connected`, then on material change until `state=ready` (§6) |
 | `[STATUS] audio buffered_ms=` | stderr | once per start cycle, re-armed by FLUSH (§10) |

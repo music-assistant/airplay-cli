@@ -45,6 +45,16 @@ static bool bytes_contain_string(const uint8_t *data, size_t data_len,
     return bytes_contain(data, data_len, needle, strlen(needle));
 }
 
+/* Offset of the first occurrence of `needle` in `data`, or -1. */
+static long bytes_offset(const uint8_t *data, size_t data_len,
+                         const void *needle, size_t needle_len)
+{
+    for (size_t i = 0; needle_len > 0 && i + needle_len <= data_len; i++) {
+        if (memcmp(data + i, needle, needle_len) == 0) return (long)i;
+    }
+    return -1;
+}
+
 /* A bplist real object: marker 0x23 then the big-endian IEEE-754 double. */
 static bool bplist_contains_real(const uint8_t *data, size_t len, double value)
 {
@@ -729,9 +739,35 @@ static bool supported_commands_has(const uint8_t *body, int body_len,
     return found;
 }
 
+/* Offset of the enabled command-info entry of shuffle (26) or repeat (25)
+ * advertising `mode`, or -1 when the list does not hold it. The entries are
+ * serialized in list order. */
+static long supported_mode_offset(const uint8_t *body, int body_len,
+                                  int command, int mode)
+{
+    ap2_pl_node *options = ap2_pl_dict();
+    ap2_pl_dict_set(options,
+                    command == 26 ? "kMRMediaRemoteCommandInfoShuffleMode"
+                                  : "kMRMediaRemoteCommandInfoRepeatMode",
+                    ap2_pl_int(mode));
+    ap2_pl_node *info = ap2_pl_dict();
+    ap2_pl_dict_set(info, "kCommandInfoCommandKey", ap2_pl_int(command));
+    ap2_pl_dict_set(info, "kCommandInfoEnabledKey", ap2_pl_bool(true));
+    ap2_pl_dict_set(info, "kCommandInfoOptionsKey", options);
+    uint8_t *expected = NULL;
+    int expected_len = ap2_pl_serialize(info, &expected);
+    ap2_pl_free(info);
+    long offset = expected_len > 0
+                      ? bytes_offset(body, (size_t)body_len,
+                                     expected, (size_t)expected_len)
+                      : -1;
+    free(expected);
+    return offset;
+}
+
 /* The list holds the commands of the caller's controls only: the toggle goes
  * with pause, the skips and fast-forward/rewind with seek, and shuffle and
- * repeat are never in it. */
+ * repeat lead it with their modes. */
 static bool test_supportedcommands_controls(void)
 {
     struct ap2_mrp_ctx *mrp = ap2_mrp_create(
@@ -775,6 +811,45 @@ static bool test_supportedcommands_controls(void)
     CHECK(!bytes_contain_string(
         body, (size_t)body_len,
         "kMRMediaRemoteCommandInfoPreferredIntervalsKey"));
+    free(body);
+
+    /* Shuffle and repeat offered: they lead the list, enabled, off (1) until
+     * set; seek (24) follows them. */
+    ap2_mrp_set_controls(mrp, AP2_REMOTE_CONTROLS_DEFAULT |
+                                  AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_SHUFFLE) |
+                                  AP2_REMOTE_CONTROL(AP2_REMOTE_COMMAND_REPEAT));
+    CHECK(ap2_mrp_build_supportedcommands_command(mrp, &body, &body_len));
+    long shuffle_at = supported_mode_offset(body, body_len, 26, 1);
+    long repeat_at = supported_mode_offset(body, body_len, 25, 1);
+    static const char scrub[] =
+        "kMRMediaRemoteCommandInfoCanBeControlledByScrubbingKey";
+    long seek_at = bytes_offset(body, (size_t)body_len, scrub, strlen(scrub));
+    CHECK(shuffle_at >= 0 && shuffle_at < repeat_at && repeat_at < seek_at);
+    for (size_t i = 0; i < sizeof(offered) / sizeof(offered[0]); i++)
+        CHECK(supported_commands_has(body, body_len, offered[i]));
+    free(body);
+
+    /* Shuffle on is advertised as songs (3), repeat as the mode set. */
+    ap2_mrp_set_shuffle(mrp, true);
+    ap2_mrp_set_repeat(mrp, AP2_REMOTE_REPEAT_ONE);
+    CHECK(ap2_mrp_build_supportedcommands_command(mrp, &body, &body_len));
+    CHECK(supported_mode_offset(body, body_len, 26, 3) >= 0);
+    CHECK(supported_mode_offset(body, body_len, 25, 2) >= 0);
+    CHECK(supported_mode_offset(body, body_len, 26, 1) < 0);
+    CHECK(supported_mode_offset(body, body_len, 25, 1) < 0);
+    free(body);
+    ap2_mrp_set_repeat(mrp, AP2_REMOTE_REPEAT_ALL);
+    CHECK(ap2_mrp_build_supportedcommands_command(mrp, &body, &body_len));
+    CHECK(supported_mode_offset(body, body_len, 25, 3) >= 0);
+    free(body);
+
+    /* Not offered, they stay out whatever their modes. */
+    ap2_mrp_set_controls(mrp, AP2_REMOTE_CONTROLS_DEFAULT);
+    CHECK(ap2_mrp_build_supportedcommands_command(mrp, &body, &body_len));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteCommandInfoShuffleMode"));
+    CHECK(!bytes_contain_string(body, (size_t)body_len,
+                                "kMRMediaRemoteCommandInfoRepeatMode"));
     free(body);
 
     ap2_mrp_destroy(mrp);

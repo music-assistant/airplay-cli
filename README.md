@@ -36,8 +36,11 @@ Protocol and architecture detail lives in `DESIGN.md`; open work in `TODO.md`.
   logged as a `set-position command without a usable position` warning
   carrying the payload in hex. A skip by Siri is reported as
   `[EVENT] remote command=skip interval_ms=<ms>`, negative for a skip back.
-  The receiver offers the transport controls the caller names with
-  `CONTROLS=`; its stop button is reported as `[EVENT] remote command=stop`.
+  The receiver offers the controls the caller names with `CONTROLS=`; its
+  stop button is reported as `[EVENT] remote command=stop`, its shuffle and
+  repeat buttons as `[EVENT] remote command=shuffle enabled=<0|1>` and
+  `[EVENT] remote command=repeat mode=<off|one|all>` (a tap without a usable
+  mode is logged as a warning carrying the payload in hex).
 - **PTP timing**: an in-process gPTP-dialect grandmaster engine, plus a
   shared-clock daemon mode (`--ptp-daemon`/`--ptp-shared`) for multi-room.
 - **Route auto-selection** (`--protocol auto`): the binary picks RAOP vs
@@ -329,13 +332,19 @@ stdin, the single persistent audio input for the whole process lifetime.
   artwork on its own, outside a track change. An item without a duration
   (`DURATION=0`) shows as live on Apple receivers: LIVE in place of the time
   bar, and a stop button.
-- `CONTROLS=<names>` — the transport controls an Apple receiver offers on its
+- `CONTROLS=<names>` — the controls an Apple receiver offers on its
   now-playing screen (MediaRemote sessions): a comma-separated list of the
   remote commands the caller acts on, from `play`, `pause`, `stop`, `next`,
-  `previous` and `seek` (which also brings the receiver's skip and
-  fast-forward/rewind). Until it is sent, `play,pause,next,previous,seek` is
-  offered; an empty value offers none. A change during the session reaches
-  the receiver right away. Shuffle and repeat are not offered.
+  `previous`, `seek` (which also brings the receiver's skip and
+  fast-forward/rewind), `shuffle` and `repeat`. Until it is sent,
+  `play,pause,next,previous,seek` is offered; an empty value offers none. A
+  change during the session reaches the receiver right away.
+- `SHUFFLE=0|1`, `REPEAT=off|one|all` — the state the receiver's shuffle and
+  repeat buttons show, off until set; any other value is ignored with a
+  warning. A change reaches the receiver right away while that control is
+  offered. A tap on such a button only reports the event: the button changes
+  once the caller sends the new state. One repeat press on an Apple TV
+  arrives as four events asking for the same mode.
 
 `[STATUS] stopped` acknowledges `ACTION=STOP` once the receiver session has
 ended: the RTSP `TEARDOWN` was answered, or given up on after a second. A caller
