@@ -787,6 +787,15 @@ static void test_numbered_transport_commands(const uint8_t secret[KEY_SIZE])
             assert(capture.values[0] == -1);
         }
     }
+
+    /* A value is read before the number. */
+    uint8_t *body = NULL;
+    int body_len = build_modern_command_body("paus", "0", NULL, NULL, &body);
+    struct command_capture capture = run_seek_body(secret, body, body_len,
+                                                   NULL, 0);
+    free(body);
+    assert(capture.count == 1);
+    assert(capture.commands[0] == AP2_REMOTE_COMMAND_PAUSE);
 }
 
 /* CONTROLS= names the commands a caller acts on, with the names the events
