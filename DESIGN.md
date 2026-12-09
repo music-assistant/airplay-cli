@@ -1111,6 +1111,11 @@ mode; each is reported, and the caller absorbs the repeats. A shuffle press
 arrives once. A repeat tap on the iPhone card reached the sender as nothing
 (one try).
 
+Play (0), pause (1), the play/pause toggle (2), stop (3), next (4) and
+previous (5) sent in that valueless form are reported as the same events as
+their `value` forms. A HomePod (AudioAccessory, audioOS 27.2.1) sent a Siri or
+touch pause without a `value`.
+
 **Type-130 remote-control channel — off by default.** A dedicated
 length-prefixed protobuf data channel (ChaCha20-Poly1305 with HKDF-SHA512
 DataStream keys derived from the pair-verify shared secret) exists for *inbound*
