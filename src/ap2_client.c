@@ -6502,8 +6502,6 @@ void ap2cl_test_inject_clock_exchange(struct ap2cl_s *p, uint32_t count,
     pthread_mutex_unlock(&p->clock_verify_lock);
 }
 
-/* Retract the planted snapshot the way a poll that came back empty does, so a
- * test can play a lost round-trip against a receiver that is still probing. */
 /* Date the planted snapshot back by `ms`, as if the poller had fallen behind. */
 void ap2cl_test_age_clock_exchange(struct ap2cl_s *p, uint64_t ms)
 {
@@ -6512,6 +6510,8 @@ void ap2cl_test_age_clock_exchange(struct ap2cl_s *p, uint64_t ms)
     pthread_mutex_unlock(&p->clock_verify_lock);
 }
 
+/* Retract the planted snapshot the way a poll that came back empty does, so a
+ * test can play a lost round-trip against a receiver that is still probing. */
 void ap2cl_test_clear_clock_exchange(struct ap2cl_s *p)
 {
     pthread_mutex_lock(&p->clock_verify_lock);
