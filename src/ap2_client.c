@@ -4881,9 +4881,10 @@ void ap2cl_clock_readiness(struct ap2cl_s *p, ap2_clock_readiness_t *out)
      * snapshot is empty, and as a live projection while it is not. */
     if (p->state == AP2_DOWN) return;
 
-    uint64_t now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
     struct ap2_ptp_exchange ex;
     pthread_mutex_lock(&p->clock_verify_lock);
+    /* Read under the lock, so the poller cannot publish a newer snapshot. */
+    uint64_t now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
     bool have = ap2_clock_snapshot(p, now_ms, &ex);
     /* The stall window runs from the last streak actually seen, and only from
      * connect while none ever has been: a snapshot goes empty on a single lost
@@ -4899,11 +4900,16 @@ void ap2cl_clock_readiness(struct ap2cl_s *p, ap2_clock_readiness_t *out)
     pthread_mutex_unlock(&p->clock_verify_lock);
     /* The in-process engine answers from its own lock, so the audio loop may
      * ask it directly; shared-daemon mode must take the poller's snapshot.
-     * A receiver that never probes has no streak to snapshot either way. */
-    if (ap2_clock_unprobed(p))
+     * A receiver that never probes has no streak to snapshot either way.
+     * A live reading measures its ages after now_ms, so now_ms is read again
+     * behind it. */
+    if (ap2_clock_unprobed(p)) {
         have = ap2_clock_unprobed_streak(p, &ex);
-    else if (!have && !ap2_ptp_shared_active(p->ptp))
+        now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
+    } else if (!have && !ap2_ptp_shared_active(p->ptp)) {
         have = ap2_clock_query(p, &ex);
+        now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
+    }
 
     if (!have) {
         /* Nothing to measure this long after the receiver was last heard from

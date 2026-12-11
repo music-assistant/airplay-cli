@@ -248,9 +248,10 @@ static void test_engine_reannounces_once_after_peer_kick(void)
     sends_reset();
     struct ap2_ptp_ctx *ctx = ap2_ptp_create();
     assert(ctx);
-    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
+    /* Registered before the worker starts, so its first round is the kick. */
     const char *peers[1] = {"192.0.2.60"};
     ap2_ptp_set_peers(ctx, peers, 1);
+    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
 
     uint64_t at[MAX_ANNOUNCES];
     usleep(800000);
@@ -286,13 +287,15 @@ static void test_engine_kick_inside_window_does_not_stack(void)
     sends_reset();
     struct ap2_ptp_ctx *ctx = ap2_ptp_create();
     assert(ctx);
-    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
     const char *peers[1] = {"192.0.2.62"};
     ap2_ptp_set_peers(ctx, peers, 1);
+    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
+    uint64_t at[MAX_ANNOUNCES];
+    for (int i = 0; i < 100 && announces(at) == 0; i++) usleep(5000);
+    assert(announces(at) == 1);
     usleep(60000);
     ap2_ptp_set_peers(ctx, peers, 1);
 
-    uint64_t at[MAX_ANNOUNCES];
     usleep(740000);
     assert(announces(at) == 3);
     assert(at[1] - at[0] >= 30);
