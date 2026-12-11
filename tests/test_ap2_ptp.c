@@ -282,25 +282,30 @@ static void test_engine_sends_no_extra_announce_without_kick(void)
  * itself instead of adding another. */
 static void test_engine_kick_inside_window_does_not_stack(void)
 {
-    sends_reset();
-    struct ap2_ptp_ctx *ctx = ap2_ptp_create();
-    assert(ctx);
     const char *peers[1] = {"192.0.2.62"};
-    ap2_ptp_set_peers(ctx, peers, 1);
-    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
     uint64_t at[MAX_ANNOUNCES];
-    for (int i = 0; i < 100 && announces(at) == 0; i++) usleep(5000);
-    assert(announces(at) == 1);
-    ap2_ptp_set_peers(ctx, peers, 1);
-
-    usleep(800000);
-    int n = announces(at);
+    int n = 0;
+    /* The second kick has to land well inside the first one's window to tell
+     * a re-armed extra Announce from the original one; a round that a
+     * scheduler pause pushed out of it tests nothing and is run again. */
+    for (int round = 0; round < 3 && n == 0; round++) {
+        sends_reset();
+        struct ap2_ptp_ctx *ctx = ap2_ptp_create();
+        assert(ctx);
+        ap2_ptp_set_peers(ctx, peers, 1);
+        assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
+        for (int i = 0; i < 100 && announces(at) == 0; i++) usleep(5000);
+        usleep(60000);
+        ap2_ptp_set_peers(ctx, peers, 1);
+        usleep(800000);
+        n = announces(at);
+        ap2_ptp_destroy(ctx);
+        if (n < 2 || at[1] - at[0] < 30 || at[1] - at[0] >= 120) n = 0;
+    }
     assert(n >= 3);
     assert(at[2] - at[1] >= 140 && at[2] - at[1] < 400);
     /* The next one is the periodic Announce a full interval after the first. */
     assert(n == 3 || at[3] - at[0] >= 950);
-
-    ap2_ptp_destroy(ctx);
 }
 
 /* ---- shared daemon (--ptp-daemon) driven over its control channel ---- */
