@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ap2_ptp.h"
@@ -30,6 +31,19 @@ log_level *loglevel = &test_log_level;
 static pthread_mutex_t sends_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { struct sockaddr_in addr; int count; } dests[MAX_DESTS];
 static int ndests;
+
+/* When each Announce was sent (monotonic ms); the tests that read these serve
+ * a single peer, so each Announce is one datagram. */
+#define MAX_ANNOUNCES 64
+static uint64_t announce_ms[MAX_ANNOUNCES];
+static int nannounces;
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 /* The port the engine's most recently bound socket really listens on, so a
  * test can play a receiver's timing messages into it. */
@@ -52,10 +66,13 @@ int ap2_ptp_test_bind(int fd, const struct sockaddr *addr, socklen_t len)
 ssize_t ap2_ptp_test_sendto(int fd, const void *buf, size_t len, int flags,
                             const struct sockaddr *dst, socklen_t dst_len)
 {
-    (void)fd; (void)buf; (void)flags; (void)dst_len;
+    (void)fd; (void)flags; (void)dst_len;
     struct sockaddr_in d;
     memcpy(&d, dst, sizeof(d));
     pthread_mutex_lock(&sends_lock);
+    if (len > 0 && ntohs(d.sin_port) == 320 && (((const uint8_t *)buf)[0] & 0x0F) == 0xB &&
+        nannounces < MAX_ANNOUNCES)
+        announce_ms[nannounces++] = monotonic_ms();
     int i = 0;
     for (; i < ndests; i++)
         if (dests[i].addr.sin_addr.s_addr == d.sin_addr.s_addr &&
@@ -97,7 +114,18 @@ static void sends_reset(void)
 {
     pthread_mutex_lock(&sends_lock);
     ndests = 0;
+    nannounces = 0;
     pthread_mutex_unlock(&sends_lock);
+}
+
+/* Copy the Announce instants recorded so far; returns how many. */
+static int announces(uint64_t *out)
+{
+    pthread_mutex_lock(&sends_lock);
+    int n = nannounces;
+    memcpy(out, announce_ms, (size_t)n * sizeof(*out));
+    pthread_mutex_unlock(&sends_lock);
+    return n;
 }
 
 /* Timing datagrams (PTP ports) recorded for `ip`; the daemon's control acks
@@ -209,6 +237,66 @@ static void test_engine_follows_receiver_mid_session(void)
     /* A datagram already past the peer snapshot may still go out. */
     usleep(100000);
     assert_silent_to("192.0.2.30", 600);
+
+    ap2_ptp_destroy(ctx);
+}
+
+/* A peer kick sends an Announce at once and exactly one more ~150 ms later;
+ * the periodic one follows a full interval after the kick. */
+static void test_engine_reannounces_once_after_peer_kick(void)
+{
+    sends_reset();
+    struct ap2_ptp_ctx *ctx = ap2_ptp_create();
+    assert(ctx);
+    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
+    const char *peers[1] = {"192.0.2.60"};
+    ap2_ptp_set_peers(ctx, peers, 1);
+
+    uint64_t at[MAX_ANNOUNCES];
+    usleep(800000);
+    assert(announces(at) == 2);
+    assert(at[1] - at[0] >= 140 && at[1] - at[0] < 400);
+    usleep(400000);
+    assert(announces(at) == 3);
+    assert(at[2] - at[0] >= 950);
+
+    ap2_ptp_destroy(ctx);
+}
+
+/* A receiver served without a kick only gets the periodic Announces. */
+static void test_engine_sends_no_extra_announce_without_kick(void)
+{
+    sends_reset();
+    struct ap2_ptp_ctx *ctx = ap2_ptp_create();
+    assert(ctx);
+    assert(ap2_ptp_engine_start(ctx, any_iface(), "192.0.2.61"));
+
+    uint64_t at[MAX_ANNOUNCES];
+    usleep(1300000);
+    assert(announces(at) == 2);
+    assert(at[1] - at[0] >= 950);
+
+    ap2_ptp_destroy(ctx);
+}
+
+/* A second kick inside the window moves the extra Announce to 150 ms after
+ * itself instead of adding another. */
+static void test_engine_kick_inside_window_does_not_stack(void)
+{
+    sends_reset();
+    struct ap2_ptp_ctx *ctx = ap2_ptp_create();
+    assert(ctx);
+    assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
+    const char *peers[1] = {"192.0.2.62"};
+    ap2_ptp_set_peers(ctx, peers, 1);
+    usleep(60000);
+    ap2_ptp_set_peers(ctx, peers, 1);
+
+    uint64_t at[MAX_ANNOUNCES];
+    usleep(740000);
+    assert(announces(at) == 3);
+    assert(at[1] - at[0] >= 30);
+    assert(at[2] - at[1] >= 140 && at[2] - at[1] < 400);
 
     ap2_ptp_destroy(ctx);
 }
@@ -473,6 +561,12 @@ int main(int argc, char **argv)
         {"engine_start_serves_device_before_setpeers",
          test_engine_start_serves_device_before_setpeers},
         {"engine_follows_receiver_mid_session", test_engine_follows_receiver_mid_session},
+        {"engine_reannounces_once_after_peer_kick",
+         test_engine_reannounces_once_after_peer_kick},
+        {"engine_sends_no_extra_announce_without_kick",
+         test_engine_sends_no_extra_announce_without_kick},
+        {"engine_kick_inside_window_does_not_stack",
+         test_engine_kick_inside_window_does_not_stack},
         {"daemon_serves_new_receiver_after_old_ones_unregister",
          test_daemon_serves_new_receiver_after_old_ones_unregister},
         {"daemon_serves_nine_receivers_at_once", test_daemon_serves_nine_receivers_at_once},

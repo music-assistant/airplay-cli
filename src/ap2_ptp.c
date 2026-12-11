@@ -99,6 +99,11 @@ extern log_level *loglevel;
 #define PTP_SYNC_INTERVAL_NS       125000000ULL   /* 125 ms -> logInterval -3 */
 #define PTP_LOG_ANNOUNCE_INTERVAL  0
 #define PTP_LOG_SYNC_INTERVAL      (-3)
+/* One extra Announce this long after each peer kick: receivers such as Sonos,
+ * Samsung and WiiM qualify our clock only after two Announces that arrive
+ * once they have the peer list, and would otherwise wait for the next
+ * periodic one. */
+#define PTP_KICK_REANNOUNCE_NS     150000000ULL   /* 150 ms */
 
 /* Sizes the fixed peer tables (engine peer list, exchange slots, the follow
  * table mirrored in shm), well above any real multi-room group. The daemon
@@ -1120,7 +1125,7 @@ static void ptp_note_own_grandmaster(struct ap2_ptp_ctx *ctx, const uint8_t *buf
 static void *ptp_thread_func(void *arg)
 {
     struct ap2_ptp_ctx *ctx = (struct ap2_ptp_ctx *)arg;
-    uint64_t last_announce = 0, last_sync = 0;
+    uint64_t last_announce = 0, last_sync = 0, reannounce_at = 0;
 
     while (ctx->ptp_running) {
         uint64_t now = ap2_ptp_now_ns(ctx);
@@ -1161,12 +1166,18 @@ static void *ptp_thread_func(void *arg)
          * clock stays quiet so it does not compete with the elected master.
          * A peer kick bypasses the intervals once so a freshly registered
          * receiver measures the clock immediately instead of waiting out the
-         * announce/sync cadence. */
+         * announce/sync cadence, and is followed by one extra Announce
+         * (PTP_KICK_REANNOUNCE_NS); a kick before that re-arms it. */
         if (gm) {
             if (peer_kick || now - last_announce >= PTP_ANNOUNCE_INTERVAL_NS) {
                 ptp_send_announce(ctx);
                 ptp_send_signaling(ctx);      /* iOS pairs these at 1/s */
                 last_announce = now;
+                if (peer_kick) reannounce_at = now + PTP_KICK_REANNOUNCE_NS;
+            } else if (reannounce_at && now >= reannounce_at) {
+                ptp_send_announce(ctx);
+                ptp_send_signaling(ctx);
+                reannounce_at = 0;
             }
             if (peer_kick || now - last_sync >= PTP_SYNC_INTERVAL_NS) {
                 ptp_send_sync(ctx);

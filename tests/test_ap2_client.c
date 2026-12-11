@@ -4461,7 +4461,8 @@ static void test_clock_readiness_report(void)
     ap2cl_clock_readiness(client, &r);
     uint64_t after = test_now_unix_ms();
     assert(r.state == AP2_CLOCK_PROBING);
-    assert(r.streak_ms == 100 && r.exchanges == 2);
+    assert(r.streak_ms >= 100 && r.streak_ms <= 100 + after - before);
+    assert(r.exchanges == 2);
     assert(r.ready_in_ms > 2100 && r.ready_in_ms <= 2200);
     /* The projection reads the clock once inside the call, so bracketing it by
      * the call's own span pins it exactly however long the call takes. */
@@ -4469,12 +4470,15 @@ static void test_clock_readiness_report(void)
     assert(r.ready_at_unix_ms <= after + 2200);
 
     /* A streak whose projection has passed reports ready, with no wait left. */
+    before = test_now_unix_ms();
     ap2cl_test_inject_clock_exchange(client, 12, 3000, 0);
     ap2cl_clock_readiness(client, &r);
+    after = test_now_unix_ms();
     assert(r.state == AP2_CLOCK_READY);
     assert(r.ready_in_ms == 0);
     assert(r.ready_at_unix_ms != 0);
-    assert(r.streak_ms == 3000 && r.exchanges == 12);
+    assert(r.streak_ms >= 3000 && r.streak_ms <= 3000 + after - before);
+    assert(r.exchanges == 12);
 
     /* The Apple fast bound moves readiness in: the streak still probing on a
      * generic receiver is already ready on an Apple one. */
@@ -4495,6 +4499,58 @@ static void test_clock_readiness_report(void)
 
     ap2cl_destroy(client);
     puts("ap2_client clock readiness report tests passed");
+}
+
+/* The shared daemon's snapshot is refreshed once per poll round, so a reading
+ * can find it up to a round old. It still projects from the streak's real
+ * start, as a fresh query would, and the verification corrects a join onto
+ * that same instant. */
+static void test_clock_readiness_from_aged_snapshot(void)
+{
+    ap2_device_info_t device = {
+        .name = "aged snapshot test",
+        .address = "127.0.0.1",
+        .port = 7000,
+        .txt_records = "model=Era 100",
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_set_splice(client, true);
+    ap2cl_test_set_use_ptp(client, true);
+    ap2cl_test_set_session_state(client, AP2_CONNECTED);
+    ap2_clock_readiness_t r;
+
+    ap2cl_test_inject_clock_exchange(client, 2, 100, 0);
+    ap2cl_clock_readiness(client, &r);
+    uint64_t fresh_at = r.ready_at_unix_ms;
+    usleep(AP2_CLOCK_VERIFY_POLL_MS * 1000);
+    ap2cl_clock_readiness(client, &r);
+    assert(r.state == AP2_CLOCK_PROBING);
+    assert(r.ready_at_unix_ms == fresh_at);
+    assert(r.streak_ms >= 100 + AP2_CLOCK_VERIFY_POLL_MS);
+
+    uint64_t start_ms = test_now_unix_ms() + 1500;
+    uint64_t at = 0;
+    ap2cl_set_start_join(client, true);
+    assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
+    assert(ap2cl_clock_verify_armed(client));
+    uint64_t before = test_now_unix_ms();
+    ap2cl_test_inject_clock_exchange(client, 1, 0, 0);
+    uint64_t after = test_now_unix_ms();
+    usleep(200000);
+    ap2_clock_verify_event_t ev;
+    assert(ap2cl_clock_verify_poll(client, &ev) == AP2_CLOCK_VERIFY_CORRECTED);
+    assert(ev.at_unix_ms >= before + 2300 && ev.at_unix_ms <= after + 2300);
+
+    ap2cl_destroy(client);
+    puts("ap2_client clock readiness from aged snapshot tests passed");
 }
 
 /* A receiver that never probes is reported as such: a permanently dead
@@ -4553,10 +4609,13 @@ static void test_clock_stall_detection(void)
 
     /* Stalled is not terminal: a receiver that starts probing late is picked
      * up on the next sample and runs on to ready as usual. */
+    uint64_t before = test_now_unix_ms();
     ap2cl_test_inject_clock_exchange(client, 2, 100, 0);
     ap2cl_clock_readiness(client, &r);
+    uint64_t after = test_now_unix_ms();
     assert(r.state == AP2_CLOCK_PROBING);
-    assert(r.streak_ms == 100 && r.exchanges == 2);
+    assert(r.streak_ms >= 100 && r.streak_ms <= 100 + after - before);
+    assert(r.exchanges == 2);
     assert(r.ready_in_ms > 2100 && r.ready_in_ms <= 2200);
     ap2cl_test_inject_clock_exchange(client, 20, 3000, 0);
     ap2cl_clock_readiness(client, &r);
@@ -5033,6 +5092,7 @@ int main(int argc, char **argv)
     test_buffered_resume_anchor_retry_keeps_held_frame();
     test_buffered_flush_names_wire_sequence();
     test_clock_readiness_report();
+    test_clock_readiness_from_aged_snapshot();
     test_clock_stall_detection();
     test_clock_unprobed_receiver();
     test_follow_fallback();

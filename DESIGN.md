@@ -246,6 +246,12 @@ authority. The engine (`ap2_ptp.c`) implements:
   to it, so it stays silent while it has no timing peers (an idle
   `--ptp-daemon`). The in-process engine starts with the receiver as its only
   peer until SETPEERS fills in the list.
+- **Peer kick** — a change of the peer list (SETPEERS, the daemon's
+  registrations) or a daemon `K` sends Announce and Sync at once, plus one
+  extra Announce 150 ms later. Receivers such as Sonos, Samsung and WiiM
+  qualify our clock only after two Announces that arrive once they have the
+  peer list; without the extra one they wait ~1 s for the next periodic
+  Announce before they start probing.
 - **Unicast negotiation** — REQUEST_UNICAST_TRANSMISSION Signaling TLVs from
   receivers are answered with GRANT TLVs (Apple receivers request unicast
   Announce/Sync/Delay_Resp this way).
@@ -371,17 +377,16 @@ daemon answers `Q <ip>` with the streak ages. Readiness = streak start
 granted the observed fast bound (third exchange + 250 ms).
 
 **Probing starts at CONNECT, not at the anchor announce.** A receiver begins
-sending Delay_Req about a second after the session connects, on its own
-schedule, with no anchor ever announced and no START ever sent — measured on a
-Samsung Music Frame (HW-LS60D): SETPEERS at T+0.00, first Delay_Req at
-T+1.078, then 187 probes over 24 s of pure idle. A cold-join field log agrees
-independently (streak began 1.04 s after SETPEERS, before which the anchor
-announce at T+0.20 had already gone out and changed nothing). So the ~1.05 s is
-the device's own latency and a START does not accelerate it. That makes
-readiness measurable BEFORE the first start, which is what
+sending Delay_Req shortly after the session connects, on its own schedule,
+with no anchor ever announced and no START ever sent: once it has the peer list
+it waits for the two Announces of the peer kick (section 4) — measured on a
+Samsung Music Frame (HW-LS60D), a WiiM Pro, a Sonos Port and a SYMFONISK
+Bookshelf: SETPEERS at T+0.00, first Delay_Req at T+0.27-0.31, then probes
+through pure idle. An anchor announce or a START does not accelerate it. That
+makes readiness measurable BEFORE the first start, which is what
 `[STATUS] clock_ready` reports (below) — a caller that waits for it never has to
-guess a join headroom. Readiness is a property of the device (~1.08 s to the
-first probe plus the 2.3 s lock window ≈ 3.4 s after connect), so any fixed
+guess a join headroom. Readiness is a property of the device (~0.3 s to the
+first probe plus the 2.3 s lock window ≈ 2.6 s after connect), so any fixed
 headroom is either too short to catch a probe or needlessly slow. Enforcement,
 for callers that start before readiness anyway:
 
@@ -507,9 +512,8 @@ would plan against moving more than 50 ms from the one last reported; the
 exchange count rides along as telemetry but never triggers a line by itself —
 sampled at most every 250 ms, ending at the first `state=ready`. The 50 ms is
 the projection's own jitter: it is arithmetic on two live readings, so it
-wobbles by a millisecond or two in-process (two clocks each truncated to
-milliseconds) and drifts with the snapshot's age under the shared daemon, and
-comparing exactly would report that wobble as news every sample. Measuring
+wobbles by a millisecond or two (two clocks each truncated to milliseconds),
+and comparing exactly would report that wobble as news every sample. Measuring
 against the last line sent rather than the last sample keeps a slow drift from
 hiding under the tolerance forever. `state=stalled` does NOT end the reporting
 (a receiver that begins probing late still reports `probing` and then `ready`)
@@ -518,8 +522,10 @@ for the next cycle, comparison baseline included, so the first line of a cycle
 is judged against nothing the previous one left behind. The projection is
 recomputed per emission and never cached. In shared-daemon mode the snapshot
 comes from the poller thread, started at connect, because the daemon's `Q`
-round-trip blocks and the audio loop must never make it inline; the in-process
-engine is queried directly under its own lock.
+round-trip blocks and the audio loop must never make it inline. Its ages are
+carried forward to the moment it is read, so a snapshot up to a poll round old
+projects the same instant as a fresh query. The in-process engine is queried
+directly under its own lock.
 
 **Downstream render-latency is informational, not applied.** A receiver whose
 audible output sits behind an external pipeline reports that delay in its
