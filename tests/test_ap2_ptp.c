@@ -288,19 +288,24 @@ static void test_engine_kick_inside_window_does_not_stack(void)
     /* The second kick has to land well inside the first one's window to tell
      * a re-armed extra Announce from the original one; a round that a
      * scheduler pause pushed out of it tests nothing and is run again. */
-    for (int round = 0; round < 3 && n == 0; round++) {
+    for (int round = 0; round < 8 && n == 0; round++) {
         sends_reset();
         struct ap2_ptp_ctx *ctx = ap2_ptp_create();
         assert(ctx);
         ap2_ptp_set_peers(ctx, peers, 1);
         assert(ap2_ptp_engine_start(ctx, any_iface(), NULL));
         for (int i = 0; i < 100 && announces(at) == 0; i++) usleep(5000);
-        usleep(60000);
+        assert(announces(at) >= 1);
+        while (monotonic_ms() < at[0] + 50) usleep(2000);
         ap2_ptp_set_peers(ctx, peers, 1);
         usleep(800000);
         n = announces(at);
         ap2_ptp_destroy(ctx);
-        if (n < 2 || at[1] - at[0] < 30 || at[1] - at[0] >= 120) n = 0;
+        if (n < 2 || at[1] - at[0] < 30 || at[1] - at[0] >= 130) {
+            fprintf(stderr, "kick gap %llu ms outside the window, again\n",
+                    n < 2 ? 0ULL : (unsigned long long)(at[1] - at[0]));
+            n = 0;
+        }
     }
     assert(n >= 3);
     assert(at[2] - at[1] >= 140 && at[2] - at[1] < 400);
