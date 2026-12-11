@@ -164,7 +164,7 @@ struct ptp_follow {
 /* A receiver mid-session probes at least ~1 Hz, so 3 s of silence means its
  * PTP client stopped (session teardown); the next probe then starts a NEW
  * streak, which is what clock-readiness is measured from. */
-#define PTP_EXCHANGE_GAP_NS    3000000000ULL      /* silence that ends a probe streak */
+#define PTP_EXCHANGE_GAP_NS    ((uint64_t)AP2_PTP_EXCHANGE_GAP_MS * 1000000ULL)
 
 /* A receiver that takes our clock announces a grandmaster of its own only in
  * the first moments of a session (three Announces within ~0.4 s). One that

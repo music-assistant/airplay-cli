@@ -3872,7 +3872,8 @@ static bool ap2_clock_query(struct ap2cl_s *p, struct ap2_ptp_exchange *ex)
 }
 
 /* The poller's probe-streak snapshot with its ages carried forward to now_ms,
- * so it reads like a query made at that instant. False when there is none.
+ * so it reads like a query made at that instant. False when there is none, or
+ * when it has aged past the streak gap, as the daemon would then report.
  * Caller holds clock_verify_lock. */
 static bool ap2_clock_snapshot(const struct ap2cl_s *p, uint64_t now_ms,
                                struct ap2_ptp_exchange *ex)
@@ -3884,7 +3885,7 @@ static bool ap2_clock_snapshot(const struct ap2cl_s *p, uint64_t now_ms,
     ex->first_ms += age_ms;
     ex->last_ms += age_ms;
     if (ex->count >= 3) ex->third_ms += age_ms;
-    return true;
+    return ex->last_ms <= AP2_PTP_EXCHANGE_GAP_MS;
 }
 
 /* The connect-counted streak of a receiver that never probes (see
@@ -6503,6 +6504,14 @@ void ap2cl_test_inject_clock_exchange(struct ap2cl_s *p, uint32_t count,
 
 /* Retract the planted snapshot the way a poll that came back empty does, so a
  * test can play a lost round-trip against a receiver that is still probing. */
+/* Date the planted snapshot back by `ms`, as if the poller had fallen behind. */
+void ap2cl_test_age_clock_exchange(struct ap2cl_s *p, uint64_t ms)
+{
+    pthread_mutex_lock(&p->clock_verify_lock);
+    p->clock_verify_exchange_unix_ms -= ms;
+    pthread_mutex_unlock(&p->clock_verify_lock);
+}
+
 void ap2cl_test_clear_clock_exchange(struct ap2cl_s *p)
 {
     pthread_mutex_lock(&p->clock_verify_lock);

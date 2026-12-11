@@ -84,6 +84,7 @@ bool ap2cl_test_mrp_session_eligible(bool encrypted, bool stored_credentials,
                                      bool apple_model);
 void ap2cl_test_inject_clock_exchange(struct ap2cl_s *p, uint32_t count,
                                       uint64_t first_ms, uint64_t third_ms);
+void ap2cl_test_age_clock_exchange(struct ap2cl_s *p, uint64_t ms);
 void ap2cl_test_clear_clock_exchange(struct ap2cl_s *p);
 void ap2cl_test_set_session_state(struct ap2cl_s *p, ap2_state_t state);
 void ap2cl_test_set_clock_marks(struct ap2cl_s *p, uint64_t connected_ms,
@@ -4535,6 +4536,11 @@ static void test_clock_readiness_from_aged_snapshot(void)
     assert(r.state == AP2_CLOCK_PROBING);
     assert(r.ready_at_unix_ms == fresh_at);
     assert(r.streak_ms >= 100 + AP2_CLOCK_VERIFY_POLL_MS);
+
+    /* A snapshot older than the streak gap is no streak any more. */
+    ap2cl_test_age_clock_exchange(client, AP2_PTP_EXCHANGE_GAP_MS);
+    ap2cl_clock_readiness(client, &r);
+    assert(r.state == AP2_CLOCK_COLD);
 
     uint64_t start_ms = test_now_unix_ms() + 1500;
     uint64_t at = 0;
