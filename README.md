@@ -88,7 +88,7 @@ and the `[STATUS] started` ack always reports the true scheduled instant.
 
 **Late joins: wait for the receiver's clock instead of guessing a headroom.**
 A receiver that has just connected cannot seat an anchor yet — it begins
-probing our PTP clock about a second after connect, on its own schedule, and
+probing our PTP clock shortly after connect, on its own schedule, and
 its servo needs roughly 2.3 s more. That is a property of the device, so any
 fixed join headroom is either too short or needlessly slow. The binary reports
 what it measures, from connect:

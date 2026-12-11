@@ -235,8 +235,8 @@ static void status_error(const char *msg)
 #define CLOCK_READY_JITTER_MS 50
 
 /* Receiver-clock readiness, pushed from connect so the caller never has to
- * guess a join headroom: a receiver begins probing our clock about a second
- * after it connects, on its own schedule and with no anchor announced, and is
+ * guess a join headroom: a receiver begins probing our clock shortly after it
+ * connects, on its own schedule and with no anchor announced, and is
  * seated roughly AP2_CLOCK_LOCK_MS after that — a property of the device, not
  * of any fixed lead. The first line goes out unconditionally right after
  * [STATUS] connected, whatever the state, so a caller can always tell the
