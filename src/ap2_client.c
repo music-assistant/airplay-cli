@@ -3905,8 +3905,8 @@ static bool ap2_clock_unprobed_streak(struct ap2cl_s *p,
 
 /* Raise a commit's feasibility floor to the receiver's clock readiness. With
  * no live streak the clock is cold: the floor is left alone (a receiver that
- * has just connected takes about a second to start probing, so an early
- * commit has nothing to measure yet) and *clock_cold tells the commit to arm
+ * has just connected does not probe yet, so an early commit has nothing to
+ * measure) and *clock_cold tells the commit to arm
  * the post-commit verification instead. Callers that can wait should instead
  * follow ap2cl_clock_readiness from connect and commit once it reports ready. */
 static uint64_t ap2_clock_floor(struct ap2cl_s *p, uint64_t floor_ntp,
