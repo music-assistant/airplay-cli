@@ -346,7 +346,11 @@ frozen anchor line below is not re-based at all: it stays exactly where the
 first START put it, and the commanded instant is expressed as a pad of encoded
 silence up to it (§10). A lapsed line, a deny-listed receiver and the RAOP
 paths re-base instead, and their first packet carries a fresh restart marker
-and sync announcement for the new timeline. The caller can gate
+and sync announcement for the new timeline. On the RAOP paths that timeline
+starts at or above the previous FLUSH's RTP line: the build patches libraop
+(`patches/`) to move its RTP timestamps up when the commanded start would land
+below it, so a receiver that drops everything below the line (shairport-sync)
+keeps the start of the new audio. The caller can gate
 the command on the one-shot `[STATUS] audio buffered_ms=` line — emitted once a
 complete transport packet is buffered (or the final short packet reaches EOF),
 and re-armed by each FLUSH — so it commits a start only after the feed is ready.
