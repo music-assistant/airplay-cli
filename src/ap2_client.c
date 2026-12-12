@@ -102,15 +102,20 @@ extern log_level *loglevel;
  * after the connection and the audio feed are both confirmed, so no setup
  * slack is needed on top. */
 #define AP2_MIN_WARM_LEAD_MS         250
+/* A receiver that refused an anchor needs this long after accepting one to
+ * render from it; closer, Sonos receivers lost the start of the audio or
+ * seated late. */
+#define AP2_ANCHOR_RETRY_LEAD_MS     750
 /* Receiver clock readiness, measured from its PTP probe streak (Delay_Req/
  * Pdelay_Req RX tracked per peer by the timing engine or the shared daemon).
  * A third-party receiver seats its render position once, with whatever
  * servo state it has at the anchor instant, and keeps that seat for the
- * whole session — so its anchor must clear the full measured servo-lock
- * window from the streak start (Sonos Era 100: 1.7-2.3 s). Apple receivers
- * converge a still-settling servo onto the anchor and are ready shortly
- * after their third exchange. */
-#define AP2_CLOCK_LOCK_MS            2300
+ * whole session. A Sonos Port and a SYMFONISK Bookshelf seat right from about
+ * 1.5 s after their first probe (about 1 ms late at this window's end), so
+ * the caller's lead on top of the window keeps a margin past that. Apple
+ * receivers converge a still-settling servo onto the anchor and are ready
+ * shortly after their third exchange. */
+#define AP2_CLOCK_LOCK_MS            1250
 #define AP2_CLOCK_SETTLE_MS          250
 #define AP2_CLOCK_SEAT_EXCHANGES     3
 /* Shairport Sync renders once its nqptp has followed our clock for 400 ms,
@@ -2964,11 +2969,12 @@ static bool ap2_send_setrateanchortime(struct ap2cl_s *p, uint32_t rtp_time,
 /* Anchor a buffered stream's playback: rate-1 SETRATEANCHORTIME mapping the
  * current RTP head to the instant *ntp_start. A strict receiver 400s the
  * anchor until it has measured our clock (a second or two of Delay_Req), so
- * retry over the readiness window. A retry that would leave less than the
- * minimum lead moves the instant and the RTP head forward together, to the
- * floor plus one lead of retry slack, and writes the moved instant to
- * *ntp_start and *at_unix_ms. With held_rtp the anchor is a frame the
- * receiver already holds, so a late retry delays it rather than skipping. */
+ * retry over the readiness window. A retry that would leave less than
+ * AP2_ANCHOR_RETRY_LEAD_MS moves the instant and the RTP head forward
+ * together, to that lead past the retry, and writes the moved instant to
+ * *ntp_start and *at_unix_ms. The first try sends the instant as given. With
+ * held_rtp the anchor is a frame the receiver already holds, so a late retry
+ * delays it rather than skipping. */
 static bool ap2_buffered_anchor_start(struct ap2cl_s *p, uint64_t *ntp_start,
                                       uint64_t *at_unix_ms,
                                       const uint32_t *held_rtp)
@@ -2980,23 +2986,22 @@ static bool ap2_buffered_anchor_start(struct ap2cl_s *p, uint64_t *ntp_start,
     for (int try = 0; try < 12 && !anchored_ok; try++) {
         if (try) usleep(500000);
         uint64_t now_ntp = raopcl_get_ntp(NULL);
-        uint64_t floor_ntp = now_ntp + MS2NTP(AP2_MIN_WARM_LEAD_MS);
+        uint64_t floor_ntp = now_ntp + MS2NTP(AP2_ANCHOR_RETRY_LEAD_MS);
         if (try && *ntp_start < floor_ntp) {
-            uint64_t moved = floor_ntp + MS2NTP(AP2_MIN_WARM_LEAD_MS);
             if (held_rtp) {
                 /* Keep the wire head; the queued frames just render later. */
                 uint32_t shift =
-                    (uint32_t)(NTP2TS(moved, p->format.sample_rate) -
+                    (uint32_t)(NTP2TS(floor_ntp, p->format.sample_rate) -
                                NTP2TS(*ntp_start, p->format.sample_rate));
                 p->head_ts += shift;
                 atomic_store(&p->rtp_offset,
                              atomic_load(&p->rtp_offset) - shift);
             } else {
-                uint64_t head_ts = NTP2TS(moved, p->format.sample_rate);
+                uint64_t head_ts = NTP2TS(floor_ntp, p->format.sample_rate);
                 p->rtp_timestamp += (uint32_t)(head_ts - p->head_ts);
                 p->head_ts = head_ts;
             }
-            *ntp_start = moved;
+            *ntp_start = floor_ntp;
         }
         uint64_t lead_ns = 0;
         if (*ntp_start > now_ntp) {

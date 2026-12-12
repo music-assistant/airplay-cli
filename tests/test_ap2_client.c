@@ -3981,12 +3981,12 @@ static void test_clock_verified_anchor(void)
     /* A streak whose lock window ends before the anchor verifies it. */
     ap2cl_test_inject_clock_exchange(client, 2, 100, 0);
     assert(ap2cl_clock_verify_poll(client, &ev) == AP2_CLOCK_VERIFY_VERIFIED);
-    assert(ev.margin_ms > 2000 && ev.margin_ms < 3500);
+    assert(ev.margin_ms > 3000 && ev.margin_ms < 4000);
     assert(!ap2cl_clock_verify_armed(client));
     assert(ap2cl_clock_verify_poll(client, &ev) == AP2_CLOCK_VERIFY_IDLE);
 
     /* An origin start short of readiness is observed, never moved. */
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
     assert(ap2cl_clock_verify_armed(client));
     uint64_t origin_head = ap2cl_test_head_ts(client);
@@ -4000,9 +4000,9 @@ static void test_clock_verified_anchor(void)
      * on top, since the caller commits nothing back — with the wire head
      * following. The event carries the ack, so the caller maps its content
      * onto the acked instant and NO cut is taken: doing both would advance the
-     * content twice. The 1.5 s anchor falls 800 ms short of the 2.3 s lock
+     * content twice. The 1.2 s anchor falls 50 ms short of the 1.25 s lock
      * window the injected streak starts. */
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     ap2cl_set_start_join(client, true);
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
     assert(at == start_ms);
@@ -4013,8 +4013,8 @@ static void test_clock_verified_anchor(void)
     assert(ap2cl_clock_verify_poll(client, &ev) == AP2_CLOCK_VERIFY_CORRECTED);
     assert(ev.start_ack);
     assert(ev.from_unix_ms == start_ms);
-    assert(ev.at_unix_ms >= start_ms + 800);
-    assert(ev.at_unix_ms < start_ms + 900);
+    assert(ev.at_unix_ms >= start_ms + 50);
+    assert(ev.at_unix_ms < start_ms + 150);
     assert(ev.content_cut_ms == 0);
     assert(ap2cl_content_skip_bytes(client) == 0);
     uint64_t head_ms_at_rate =
@@ -4031,7 +4031,7 @@ static void test_clock_verified_anchor(void)
     /* The fallback: a join re-anchored through resume acks at commit, so a
      * later correction takes the cut instead — the caller already mapped its
      * content to the instant it was acked. */
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     ap2cl_set_start_join(client, true);
     assert(ap2cl_resume(client, start_ms, &at) == AP2_COMMIT_OK);
     assert(ap2cl_clock_verify_armed(client));
@@ -4052,7 +4052,7 @@ static void test_clock_verified_anchor(void)
     assert(ap2cl_content_skip_bytes(client) == 0);
 
     /* So does a flush, and every other reset of the corrected timeline. */
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     ap2cl_set_start_join(client, true);
     assert(ap2cl_resume(client, start_ms, &at) == AP2_COMMIT_OK);
     ap2cl_test_inject_clock_exchange(client, 1, 0, 0);
@@ -4075,7 +4075,7 @@ static void test_clock_verified_anchor(void)
 
     /* An origin start never withholds its ack: it is acked at commit and the
      * verification only observes. */
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
     assert(ap2cl_clock_verify_armed(client));
     assert(!ap2cl_start_ack_deferred(client));
@@ -4086,9 +4086,9 @@ static void test_clock_verified_anchor(void)
     /* The Apple fast bound (third exchange + settle) verifies an anchor the
      * full lock window would have corrected. */
     ap2cl_test_set_apple_model(client, true);
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
-    ap2cl_test_inject_clock_exchange(client, 3, 400, 200);
+    ap2cl_test_inject_clock_exchange(client, 3, 0, 0);
     assert(ap2cl_clock_verify_poll(client, &ev) == AP2_CLOCK_VERIFY_VERIFIED);
     assert(!ap2cl_clock_verify_armed(client));
     ap2cl_test_set_apple_model(client, false);
@@ -4119,7 +4119,7 @@ static void test_clock_verified_anchor(void)
     /* ...and even a join cannot move a line with audio already on it. That
      * terminal outcome still answers the withheld ack, with the instant that
      * stands, so the caller is never left waiting on it. */
-    start_ms = test_now_unix_ms() + 1500;
+    start_ms = test_now_unix_ms() + 1200;
     ap2cl_set_start_join(client, true);
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
     assert(ap2cl_start_ack_deferred(client));
@@ -4279,6 +4279,58 @@ static void test_buffered_anchor_retry_acks_scheduled_instant(void)
     assert(ap2cl_destroy(client));
 }
 
+/* An anchor retried after a refusal lands the retry lead past the try the
+ * receiver accepts, while the first try keeps the caller's instant even inside
+ * that lead. */
+static void test_buffered_anchor_retry_lead(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    anchor_peer_t peer = {.fd = sockets[1], .requests = 2, .refuse = 0};
+    pthread_t peer_thread;
+    assert(pthread_create(
+               &peer_thread, NULL, run_anchor_peer, &peer) == 0);
+
+    ap2_device_info_t device = {
+        .name = "buffered anchor lead test",
+        .address = "127.0.0.1",
+        .port = 7000,
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_set_use_buffered(client, true);
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+
+    uint64_t before = test_now_unix_ms();
+    uint64_t start_ms = before + 400;
+    uint64_t at = 0;
+    assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
+    uint64_t after = test_now_unix_ms();
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.ok);
+    int64_t first_error_ms = (int64_t)peer.anchor_ms[0] - (int64_t)start_ms;
+    assert(first_error_ms >= -10 && first_error_ms <= 10);
+    /* The retry samples the clock a retry interval (500 ms) after the call
+     * began at the earliest and before it returned at the latest. */
+    assert(peer.anchor_ms[1] >= before + 500 + 750 - 1);
+    assert(peer.anchor_ms[1] <= after + 750);
+    int64_t ack_error_ms = (int64_t)at - (int64_t)peer.anchor_ms[1];
+    assert(ack_error_ms >= -10 && ack_error_ms <= 10);
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    puts("ap2_client buffered anchor retry lead tests passed");
+}
+
 /* A buffered resume whose anchor is accepted late still anchors the frame the
  * receiver holds: the wire head stays put and only the schedule moves later. */
 static void test_buffered_resume_anchor_retry_keeps_held_frame(void)
@@ -4334,12 +4386,14 @@ static void test_buffered_resume_anchor_retry_keeps_held_frame(void)
     assert(peer.rtp[2] == peer.rtp[3]);
     assert(ap2cl_test_rtp_timestamp(client) == wire_rtp);
 
-    /* The retry moved the head a retry interval past the resume plan, and no
-     * further than the lead window past the retry's own clock sample. */
+    /* The retry moved the head the retry lead past its own clock sample, which
+     * came a retry interval after the resume plan; one minimum lead of slack
+     * bounds it from above. */
     uint64_t lead = 250 * format.sample_rate / 1000;
+    uint64_t retry_lead = 750 * format.sample_rate / 1000;
     uint64_t head = ap2cl_test_head_ts(client);
-    assert(head > before_ts + 2 * lead + QUEUED);
-    assert(head < after_ts + 3 * lead + QUEUED);
+    assert(head > before_ts + 2 * lead + retry_lead + QUEUED);
+    assert(head < after_ts + retry_lead + lead + QUEUED);
 
     /* Re-deriving the wire head from the moved head through the shifted offset
      * lands on the same frame. */
@@ -4464,11 +4518,11 @@ static void test_clock_readiness_report(void)
     assert(r.state == AP2_CLOCK_PROBING);
     assert(r.streak_ms >= 100 && r.streak_ms <= 100 + after - before);
     assert(r.exchanges == 2);
-    assert(r.ready_in_ms > 2100 && r.ready_in_ms <= 2200);
+    assert(r.ready_in_ms > 1050 && r.ready_in_ms <= 1150);
     /* The projection reads the clock once inside the call, so bracketing it by
      * the call's own span pins it exactly however long the call takes. */
-    assert(r.ready_at_unix_ms >= before + 2200);
-    assert(r.ready_at_unix_ms <= after + 2200);
+    assert(r.ready_at_unix_ms >= before + 1150);
+    assert(r.ready_at_unix_ms <= after + 1150);
 
     /* A streak whose projection has passed reports ready, with no wait left. */
     before = test_now_unix_ms();
@@ -4542,7 +4596,7 @@ static void test_clock_readiness_from_aged_snapshot(void)
     ap2cl_clock_readiness(client, &r);
     assert(r.state == AP2_CLOCK_COLD);
 
-    uint64_t start_ms = test_now_unix_ms() + 1500;
+    uint64_t start_ms = test_now_unix_ms() + 1200;
     uint64_t at = 0;
     ap2cl_set_start_join(client, true);
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
@@ -4553,7 +4607,7 @@ static void test_clock_readiness_from_aged_snapshot(void)
     usleep(200000);
     ap2_clock_verify_event_t ev;
     assert(ap2cl_clock_verify_poll(client, &ev) == AP2_CLOCK_VERIFY_CORRECTED);
-    assert(ev.at_unix_ms >= before + 2300 && ev.at_unix_ms <= after + 2300);
+    assert(ev.at_unix_ms >= before + 1250 && ev.at_unix_ms <= after + 1250);
 
     ap2cl_destroy(client);
     puts("ap2_client clock readiness from aged snapshot tests passed");
@@ -4622,7 +4676,7 @@ static void test_clock_stall_detection(void)
     assert(r.state == AP2_CLOCK_PROBING);
     assert(r.streak_ms >= 100 && r.streak_ms <= 100 + after - before);
     assert(r.exchanges == 2);
-    assert(r.ready_in_ms > 2100 && r.ready_in_ms <= 2200);
+    assert(r.ready_in_ms > 1050 && r.ready_in_ms <= 1150);
     ap2cl_test_inject_clock_exchange(client, 20, 3000, 0);
     ap2cl_clock_readiness(client, &r);
     assert(r.state == AP2_CLOCK_READY);
@@ -4725,7 +4779,7 @@ static void test_clock_unprobed_receiver(void)
     assert(r.ready_in_ms >= r.ready_at_unix_ms - after);
     assert(r.ready_in_ms <= r.ready_at_unix_ms - before);
 
-    /* A second after connect it is ready, well before the 2.3 s servo-lock
+    /* A second after connect it is ready, before the 1.25 s servo-lock
      * window a probing third-party receiver still gets. */
     connected = test_now_unix_ms() - 1000;
     ap2cl_test_set_clock_marks(client, connected, 0);
@@ -4752,7 +4806,7 @@ static void test_clock_unprobed_receiver(void)
     ap2cl_set_start_join(client, true);
     assert(ap2cl_start(client, connected + 500, &at) == AP2_COMMIT_OK);
     assert(at >= connected + 800);
-    assert(at < connected + 2300);
+    assert(at < connected + 1250);
     assert(!ap2cl_clock_verify_armed(client));
     assert(!ap2cl_start_ack_deferred(client));
     ap2cl_destroy(client);
@@ -5095,6 +5149,7 @@ int main(int argc, char **argv)
     test_splice_depth_bounds();
     test_clock_verified_anchor();
     test_buffered_anchor_retry_acks_scheduled_instant();
+    test_buffered_anchor_retry_lead();
     test_buffered_resume_anchor_retry_keeps_held_frame();
     test_buffered_flush_names_wire_sequence();
     test_clock_readiness_report();

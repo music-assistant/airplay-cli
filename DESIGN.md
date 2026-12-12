@@ -373,8 +373,10 @@ still-settling servo onto the line. The timing engine (in-process or daemon)
 tracks each receiver's **probe streak** — the uninterrupted run of
 Delay_Req/Pdelay_Req received from that IP, reset by a 3 s gap — and the
 daemon answers `Q <ip>` with the streak ages. Readiness = streak start
-+ 2.3 s (the measured Sonos servo-lock window), with Apple models also
-granted the observed fast bound (third exchange + 250 ms).
++ 1.25 s, with Apple models also granted the observed fast bound (third
+exchange + 250 ms). A Sonos Port and a SYMFONISK Bookshelf seat right from
+about 1.5 s after their first probe and about 1 ms late at 1.25 s, so the
+caller plans its anchor with a lead past readiness (Music Assistant: 0.5 s).
 
 **Probing starts at CONNECT, not at the anchor announce.** A receiver begins
 sending Delay_Req shortly after the session connects, on its own schedule,
@@ -386,7 +388,7 @@ through pure idle. An anchor announce or a START does not accelerate it. That
 makes readiness measurable BEFORE the first start, which is what
 `[STATUS] clock_ready` reports (below) — a caller that waits for it never has to
 guess a join headroom. Readiness is a property of the device (~0.3 s to the
-first probe plus the 2.3 s lock window ≈ 2.6 s after connect), so any fixed
+first probe plus the 1.25 s lock window ≈ 1.55 s after connect), so any fixed
 headroom is either too short to catch a probe or needlessly slow. Enforcement,
 for callers that start before readiness anyway:
 
@@ -1207,7 +1209,9 @@ both learned the hard way:
 
 Anchor acceptance differs by class: strict receivers (Sonos, WiiM) 400 the
 anchor until they have measured our clock (~1.3–2.3 s of Delay_Req, retried
-at 500 ms); lenient ones (Edifier MS50A) 200 it immediately. Neither is
+at 500 ms); lenient ones (Edifier MS50A) 200 it immediately. A retry places
+the anchor at least 750 ms after itself: a Sonos that accepted an anchor
+closer than that lost the start of the audio or seated late. Neither is
 proof of a clock lock — buffered render is hard-gated on the receiver
 actually slaving the advertised timeline, and unlike realtime there are no
 per-second sync re-announces to heal a missed election, so `RECORD` before
