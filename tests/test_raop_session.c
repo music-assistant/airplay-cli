@@ -75,6 +75,18 @@ static uint64_t unix_ms_to_ntp(uint64_t ms)
     return ((ms / 1000) << 32) | (((ms % 1000) << 32) / 1000);
 }
 
+static uint64_t ntp_to_unix_ms(uint64_t ntp)
+{
+    return (ntp >> 32) * 1000ULL + (((ntp & 0xFFFFFFFFULL) * 1000ULL) >> 32);
+}
+
+/* Audible instant (unix ms) of the last start handed to libraop. */
+static uint64_t last_start_audible_ms(const struct raopcl_s *client)
+{
+    return ntp_to_unix_ms(last_start +
+                          TS2NTP(client->latency, client->sample_rate));
+}
+
 static void reset_mocks(void)
 {
     last_client = NULL;
@@ -118,6 +130,9 @@ int main(void)
     assert(last_start + TS2NTP(client.latency, client.sample_rate) ==
            unix_ms_to_ntp(replacement_ms));
 
+    /* Once the line the flush above named has passed, a 0 takes the minimum
+     * lead. */
+    mock_now = unix_ms_to_ntp(replacement_ms + 1000);
     client.state = RAOP_FLUSHED;
     assert(raop_session_commit(&client, 0, NULL) == AP2_COMMIT_OK);
     assert(last_start + TS2NTP(client.latency, client.sample_rate) ==
@@ -177,15 +192,17 @@ int main(void)
     assert(last_start + TS2NTP(client.latency, client.sample_rate) ==
            unix_ms_to_ntp(resume_ms));
 
-    /* A START with no FLUSH before it re-anchors like the first START. */
+    /* A START with no FLUSH before it re-anchors like the first START. It
+     * lands beyond the start above, whose head that flush names. */
     reset_mocks();
     client.state = RAOP_STREAMING;
-    assert(raop_session_start_at(&client, resume_ms, NULL) == AP2_COMMIT_OK);
+    const uint64_t restart_ms = resume_ms + 1000;
+    assert(raop_session_start_at(&client, restart_ms, NULL) == AP2_COMMIT_OK);
     assert(stop_calls == 1);
     assert(flush_calls == 1);
     assert(start_calls == 1);
     assert(last_start + TS2NTP(client.latency, client.sample_rate) ==
-           unix_ms_to_ntp(resume_ms));
+           unix_ms_to_ntp(restart_ms));
 
     /* The delivery-head projection: a sent chunk's playtime plus its duration
      * is the audible instant of the chunk that follows it. 352 frames is
@@ -197,6 +214,73 @@ int main(void)
            now_ms + 7);
     assert(raop_session_next_head_unix_ms(unix_ms_to_ntp(now_ms), 352, 48000) ==
            now_ms + 7);
+
+    /* A START after a FLUSH has to clear the head the flush named: the
+     * receiver drops audio stamped below it (philippe44/libraop#60). While
+     * the stream plays that head is audible one latency from the flush; two
+     * chunks of margin (16 ms) put the start above it. Latency 2.25 s: the
+     * 2 s lead plus libraop's 250 ms. */
+    reset_mocks();
+    client.latency = 99225;
+    const uint64_t flush_ms = now_ms + 600000;   /* past every earlier start */
+    const uint64_t line_ms = flush_ms + 2265;
+    mock_now = unix_ms_to_ntp(flush_ms);
+    client.state = RAOP_STREAMING;
+    assert(raop_session_flush(&client));
+    uint64_t at_ms = 0;
+    /* The 500 ms group lead lands below the line: corrected forward by the
+     * floor plus one lead of retry slack, and the ack names that instant. */
+    assert(raop_session_start_at(&client, flush_ms + 500, &at_ms) ==
+           AP2_COMMIT_OK);
+    assert(at_ms >= line_ms + 200 && at_ms <= line_ms + 201);
+    assert(last_start_audible_ms(&client) == at_ms);
+
+    /* The lead the line takes is what the warm lead reports, and a start at
+     * exactly that lead is honored. */
+    assert(raop_session_warm_lead_ms(&client) == 2266);
+    mock_now = unix_ms_to_ntp(flush_ms + 10000);
+    client.state = RAOP_STREAMING;
+    assert(raop_session_flush(&client));
+    const uint64_t warm_ms = flush_ms + 10000 + 2266;
+    assert(raop_session_start_at(&client, warm_ms, &at_ms) == AP2_COMMIT_OK);
+    assert(at_ms == warm_ms);
+    assert(last_start + TS2NTP(client.latency, client.sample_rate) ==
+           unix_ms_to_ntp(warm_ms));
+
+    /* A corrective round re-STARTs a playing stream: commit flushes it, so
+     * the instant has to clear that flush's line as well. */
+    mock_now = unix_ms_to_ntp(flush_ms + 20000);
+    client.state = RAOP_STREAMING;
+    assert(raop_session_start_at(&client, flush_ms + 20000 + 500, &at_ms) ==
+           AP2_COMMIT_OK);
+    assert(at_ms >= flush_ms + 20000 + 2265 + 200);
+
+    /* A quick pause: the resume continues the paused backlog, which the
+     * receiver plays, so it starts at the minimum lead. */
+    mock_now = unix_ms_to_ntp(flush_ms + 30000);
+    client.state = RAOP_STREAMING;
+    assert(raop_session_pause(&client));
+    assert(raop_session_resume(&client));
+    assert(last_start + TS2NTP(client.latency, client.sample_rate) ==
+           mock_now + MS2NTP(200));
+
+    /* That re-sent backlog runs the head a latency past the resume, so a
+     * flush right after it names a line that much further out. */
+    client.state = RAOP_STREAMING;
+    assert(raop_session_flush(&client));
+    assert(raop_session_start_at(&client, flush_ms + 30000 + 2300, &at_ms) ==
+           AP2_COMMIT_OK);
+    assert(at_ms >= flush_ms + 30000 + 200 + 2265 + 200);
+
+    /* The warm lead follows the latency libraop runs with, at either rate. */
+    client.latency = 11025;
+    assert(raop_session_warm_lead_ms(&client) == 266);
+    client.sample_rate = 48000;
+    client.latency = 108000;
+    assert(raop_session_warm_lead_ms(&client) == 2265);
+    client.sample_rate = 44100;
+    client.latency = 11025;
+    assert(raop_session_warm_lead_ms(NULL) == 0);
 
     client.state = RAOP_DOWN;
     assert(raop_session_commit(&client, future_ms, NULL) != AP2_COMMIT_OK);

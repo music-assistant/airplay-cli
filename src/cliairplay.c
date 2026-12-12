@@ -1563,6 +1563,13 @@ static int run_raop(cli_config_t *cfg)
     if (!start_stream_session(
             cfg, input_bpf, DEFAULT_FRAMES_PER_CHUNK))
         return 1;
+    /* warm_lead_ms: the lead a START after a FLUSH needs to clear the head
+     * the flush named (raop_session_warm_lead_ms). RAOP has no device window
+     * or render lead to report. */
+    printf("[STATUS] latency lead_ms=%d device_min_frames=0 device_max_frames=0 "
+           "device_render_ms=0 warm_lead_ms=%d\n",
+           cfg->lead_ms, raop_session_warm_lead_ms(g_raopcl));
+    fflush(stdout);
     status_connected_legacy(inet_ntoa(player_addr), cfg->port,
                             (int)TS2MS(latency, raopcl_sample_rate(g_raopcl)));
     /* Legacy RAOP has no PTP clock to measure, but the line still goes out so

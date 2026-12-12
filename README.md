@@ -84,7 +84,9 @@ complete audio packet buffered, or its final short packet reaches EOF — before
 it commands the start, then send the same start value to every member of a sync
 group. A `START_UNIX_MS` of 0 or one the transport cannot honor is corrected
 forward to the earliest feasible instant (250 ms minimum lead, 200 ms on RAOP)
-and the `[STATUS] started` ack always reports the true scheduled instant.
+and the `[STATUS] started` ack always reports the true scheduled instant. On
+RAOP a `START` after a `FLUSH` also has to clear the audio the flush discarded:
+anchor it at least `warm_lead_ms` (from the `[STATUS] latency` line) out.
 
 **Late joins: wait for the receiver's clock instead of guessing a headroom.**
 A receiver that has just connected cannot seat an anchor yet — it begins
@@ -143,7 +145,8 @@ not — a caller naming a depth knows the device better than an assumption does.
 
 The effective depth (`warm_lead_ms`), the render lead and the device window are
 printed as a `[STATUS] latency ...` line so the caller can plan group starts
-from real device capabilities.
+from real device capabilities. On the RAOP routes `warm_lead_ms` is the lead a
+`START` after a `FLUSH` needs instead (one latency plus two audio chunks).
 
 ### Pairing
 

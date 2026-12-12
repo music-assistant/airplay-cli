@@ -72,8 +72,11 @@ static struct {
     int destroys;
     int destroy_counts[MAX_CLIENTS];
     int stops;
+    int pauses;
     int flushes;
     int starts;
+    uint64_t last_start_time;  /* start_time the last start_at was given */
+    uint64_t ntp_offset;       /* how far the mock clock has moved on */
     struct raopcl_s *last_transport_client;
     uint16_t rtsp_port;   /* nonzero: connect connects the RTSP client here */
     char am[32];          /* receiver model the last create was given */
@@ -196,6 +199,12 @@ void ap2_test_raopcl_stop(struct raopcl_s *client)
     mock.last_transport_client = client;
 }
 
+void ap2_test_raopcl_pause(struct raopcl_s *client)
+{
+    mock.pauses++;
+    mock.last_transport_client = client;
+}
+
 bool ap2_test_raopcl_flush(struct raopcl_s *client)
 {
     mock.flushes++;
@@ -207,7 +216,7 @@ bool ap2_test_raopcl_flush(struct raopcl_s *client)
 bool ap2_test_raopcl_start_at(
     struct raopcl_s *client, uint64_t start_time)
 {
-    (void)start_time;
+    mock.last_start_time = start_time;
     mock.starts++;
     mock.last_transport_client = client;
     client->state = RAOP_STREAMING;
@@ -217,7 +226,7 @@ bool ap2_test_raopcl_start_at(
 uint64_t ap2_test_raopcl_get_ntp(struct ntp_s *ntp)
 {
     (void)ntp;
-    return ((uint64_t)1700000000) << 32;
+    return (((uint64_t)1700000000) << 32) + mock.ntp_offset;
 }
 
 uint32_t ap2_test_raopcl_latency(struct raopcl_s *client)
@@ -371,6 +380,55 @@ static bool test_standby_reuses_raop_compatible_connection(void)
     CHECK(ap2cl_destroy(client));
     CHECK(mock.disconnects == 1);
     CHECK(mock.destroys == 1);
+    return true;
+}
+
+/* The receiver drops audio stamped below the head a flush named
+ * (philippe44/libraop#60). On the RAOP-compatible flow a warm START therefore
+ * lands beyond that head, and the flow reports the lead that takes. */
+static bool test_compat_start_clears_flushed_head(void)
+{
+    reset_mock();
+    mock.connect_results[0] = true;
+    mock.connect_result_count = 1;
+
+    struct ap2cl_s *client = create_test_client();
+    CHECK(client != NULL);
+    CHECK(ap2cl_connect(client));
+    struct raopcl_s *transport_client = &mock.clients[1];
+    /* 11025 frames of latency plus two 352-frame chunks at 44.1 kHz */
+    CHECK(ap2cl_warm_lead_ms(client) == 266);
+    CHECK(ap2cl_start(client, 1700000003000ULL, NULL) == AP2_COMMIT_OK);
+
+    mock.ntp_offset = ((uint64_t)10) << 32;
+    const uint64_t now_ms = 1700000010000ULL;
+    uint64_t at_ms = 0;
+    CHECK(ap2cl_flush(client));
+    CHECK(ap2cl_resume(client, now_ms + 100, &at_ms) == AP2_COMMIT_OK);
+    CHECK(at_ms >= now_ms + 265 + 200);
+
+    mock.ntp_offset = ((uint64_t)20) << 32;
+    CHECK(ap2cl_flush(client));
+    CHECK(ap2cl_resume(client, now_ms + 10000 + 266, &at_ms) == AP2_COMMIT_OK);
+    CHECK(at_ms == now_ms + 10000 + 266);
+
+    mock.ntp_offset = ((uint64_t)30) << 32;
+    ap2cl_pause(client);
+    CHECK(mock.pauses == 1);
+    CHECK(mock.last_transport_client == transport_client);
+    /* An un-pause continues the paused backlog at the minimum lead. */
+    ap2cl_play(client);
+    const uint64_t latency_ntp = TS2NTP(transport_client->latency,
+                                        transport_client->sample_rate);
+    CHECK(mock.last_start_time + latency_ntp ==
+          mock.ntp_offset + (((uint64_t)1700000000) << 32) + MS2NTP(200));
+    /* Its re-sent backlog runs the head one latency past it, so a flush
+     * right after names a line that much further out. */
+    CHECK(ap2cl_flush(client));
+    CHECK(ap2cl_resume(client, now_ms + 20000 + 300, &at_ms) == AP2_COMMIT_OK);
+    CHECK(at_ms >= now_ms + 20000 + 200 + 265 + 200);
+
+    CHECK(ap2cl_destroy(client));
     return true;
 }
 
@@ -534,6 +592,7 @@ int main(void)
     if (!test_disconnect_reconnect_and_failure_cleanup() ||
         !test_final_cleanup_order() ||
         !test_standby_reuses_raop_compatible_connection() ||
+        !test_compat_start_clears_flushed_head() ||
         !test_compat_control_health() ||
         !test_compat_volume_db() ||
         !test_compat_teardown_and_receiver_closed())

@@ -26,7 +26,9 @@ ap2_commit_result_t raop_session_commit(struct raopcl_s *client,
 /* Re-anchor a flushed stream to a new audible start (the START after a FLUSH)
  * under the same contract. Unlike commit it does not stop/flush again — the
  * receiver buffer was already discarded by raop_session_flush — so no
- * crypto/sequence state is reset. */
+ * crypto/sequence state is reset. The receiver drops audio stamped below the
+ * head a flush named, so after a flush an instant that does not clear that
+ * head (raop_session_warm_lead_ms from the flush on) is infeasible too. */
 ap2_commit_result_t raop_session_start_at(struct raopcl_s *client,
                                           uint64_t start_unix_ms,
                                           uint64_t *at_unix_ms);
@@ -43,6 +45,12 @@ bool raop_session_pause(struct raopcl_s *client);
 
 /* Resume a paused stream without discarding libraop's retained backlog. */
 bool raop_session_resume(struct raopcl_s *client);
+
+/* Minimum lead (ms) from now that a START after a FLUSH needs to be honored
+ * exactly: libraop sends one latency ahead of the audible position, and the
+ * receiver drops audio stamped below the head the flush named. 0 without a
+ * client. */
+int raop_session_warm_lead_ms(struct raopcl_s *client);
 
 /* Audible instant (unix ms) of the chunk that follows one sent with
  * raopcl_send_chunk, from that send's playtime and frame count. RAOP

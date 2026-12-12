@@ -357,7 +357,9 @@ wall clock), and the `[STATUS] started requested_unix_ms= at_unix_ms=` ack
 always reports the true scheduled instant — the caller compares the two, logs
 corrections, and re-aligns a group by re-STARTing every member at the largest
 reported instant. The minimum lead (250 ms; 200 ms on RAOP) covers only the
-commit round-trips since the connection and the feed are already up. One start
+commit round-trips since the connection and the feed are already up. On RAOP a
+START after a FLUSH has a second floor, the flushed head (below), so a warm
+START there needs the `warm_lead_ms` the binary reports. One start
 acks late by design: a `START_JOIN=1` first START onto a cold receiver clock
 WITHHOLDS its ack until the clock verification below resolves, so the instant
 it reports is one the receiver can actually seat. Exactly one ack still leaves
@@ -543,7 +545,17 @@ Per path:
 
 - **RAOP / RAOP-compat** — raopcl renders a frame one latency after its
   frame-clock position, so the timeline is started one lead early:
-  `raopcl_start_at(T_ntp − latency)`.
+  `raopcl_start_at(T_ntp − latency)`. The receiver drops every frame stamped
+  below the head a FLUSH named (philippe44/libraop#60). While the stream
+  plays, libraop's head trails the wall clock, so that head is audible one
+  latency after the flush (one latency after the last start or resume when
+  that runs further). A START after a FLUSH has to land beyond it: a T inside
+  it is corrected forward like any infeasible T. An un-pause re-sends the
+  paused backlog on its own stamps, which the receiver plays, so it keeps the
+  minimum lead.
+  `warm_lead_ms` on the `[STATUS] latency` line is that lead from the flush
+  on: the latency (2250 ms by default; more when the receiver declares a
+  longer `Audio-Latency`) plus two chunks of margin.
 - **Native AP2, PTP realtime** — a **frozen anchor line**: at `start_at` the
   rtp↔wall mapping is fixed once — `wall0 = T_ns − latency_ms` (audible =
   frame-clock position, so the line starts one lead early) and
@@ -1311,8 +1323,8 @@ deny-list entry, not a policy retreat.
   stdin input into one bounded ring for the whole session, decoupled from
   network pacing. A warm seek/next is `ACTION=FLUSH`: it quiesces the audio
   sends, performs the transport's warm-boundary action (splice timeline: keep
-  the receiver queue; deny-listed/stock path: RTSP FLUSH), parks the reader to
-  take exclusive fd access, resets the ring, and drains stdin to `EAGAIN` —
+  the receiver queue; deny-listed/stock path and RAOP: RTSP FLUSH), parks the
+  reader to take exclusive fd access, resets the ring, and drains stdin to `EAGAIN` —
   removing exactly the pre-flush audio the caller stopped writing — then acks
   `[STATUS] flushed` and releases the reader onto the empty ring. The stream
   is then idle-primed: it keeps buffering the next track and sends nothing
@@ -1485,7 +1497,7 @@ verbosity, never its stream.
 |---|---|---|
 | `[STATUS] route` | stdout | once, before any connect attempt |
 | `[STATUS] capabilities` | stdout | once after connect, AirPlay 2 route only |
-| `[STATUS] latency` | stdout | once after connect, AirPlay 2 route only |
+| `[STATUS] latency` | stdout | once after connect |
 | `[STATUS] mrp path=channel` | stdout | once after connect, only when type-130 is enabled (§8) |
 | `[STATUS] mrp path=command` | stdout | on each change of the `/command` HTTP status |
 | `[EVENT] remote command=` | stdout | device-originated remote-control press; a scrub carries `position_ms=`, a skip `interval_ms=` (negative skips back), a shuffle `enabled=` (`0` or `1`), a repeat `mode=` (`off`, `one` or `all`) |

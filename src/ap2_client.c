@@ -4984,8 +4984,7 @@ void ap2cl_pause(struct ap2cl_s *p)
     if (!p) return;
     if (p->raopcl) {
         ap2_raop_head_reset(p);
-        raopcl_pause(p->raopcl);
-        raopcl_flush(p->raopcl);
+        raop_session_pause(p->raopcl);
     }
     if (p->splice_timeline) {
         /* Splice pause stops the CONTENT, never the wire: an Apple receiver
@@ -5038,9 +5037,7 @@ void ap2cl_play(struct ap2cl_s *p)
     p->content_paused = false;
     if (p->raopcl) {
         ap2_raop_head_reset(p);
-        int lat = raopcl_latency(p->raopcl);
-        uint64_t now = raopcl_get_ntp(NULL);
-        raopcl_start_at(p->raopcl, now + MS2NTP(200) - TS2NTP(lat, raopcl_sample_rate(p->raopcl)));
+        raop_session_resume(p->raopcl);
     }
     if (p->flow == FLOW_NATIVE_AP2 && p->splice_timeline &&
         p->rt_anchor_valid) {
@@ -6118,11 +6115,15 @@ uint32_t ap2cl_audible_lag_frames(struct ap2cl_s *p)
 
 /* Minimum lead (ms) a warm commanded START needs for the new content to begin
  * exactly at the commanded instant: on the splice timeline the receiver's
- * queued audio (one pacing depth) plays out first, so the caller should
- * anchor beyond it. 0 = no constraint (stock flush+re-anchor path). */
+ * queued audio (one pacing depth) plays out first, and on the RAOP-compat
+ * flow the start has to clear the head the flush named
+ * (raop_session_warm_lead_ms), so the caller should anchor beyond it.
+ * 0 = no constraint (stock flush+re-anchor path). */
 int ap2cl_warm_lead_ms(struct ap2cl_s *p)
 {
-    return p && p->splice_timeline ? (int)ap2_splice_depth_ms(p) : 0;
+    if (!p) return 0;
+    if (p->flow != FLOW_NATIVE_AP2) return raop_session_warm_lead_ms(p->raopcl);
+    return p->splice_timeline ? (int)ap2_splice_depth_ms(p) : 0;
 }
 
 /* Wall-clock instant (unix ms) at which the current delivery head becomes
