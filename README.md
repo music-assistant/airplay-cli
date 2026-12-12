@@ -92,7 +92,7 @@ and the `[STATUS] started` ack always reports the true scheduled instant.
 **Late joins: wait for the receiver's clock instead of guessing a headroom.**
 A receiver that has just connected cannot seat an anchor yet — it begins
 probing our PTP clock shortly after connect, on its own schedule, and
-its servo needs roughly 2.3 s more. That is a property of the device, so any
+its servo needs about 1.5 s more. That is a property of the device, so any
 fixed join headroom is either too short or needlessly slow. The binary reports
 what it measures, from connect:
 
@@ -103,12 +103,14 @@ what it measures, from connect:
 The first line arrives right after `[STATUS] connected`, whatever the state, so
 a caller never blocks on a line that will not come; further lines follow only
 when the state or the projected instant changes, ending at the first
-`state=ready`. Plan a join anchor at or after `ready_at_unix_ms` (valid only
-when `state` is `probing` or `ready`). `mode=ntp` means readiness is not
-measurable for this session — legacy RAOP, or a PTP session that fell back to
-the NTP responder — so do not wait for it. `state=cold` can also persist
-indefinitely for a receiver past the timing engine's 64-peer limit, so keep a
-timeout. `FLUSH` and `START` re-arm the reporting for the next cycle.
+`state=ready`. Plan a join anchor with a lead past `ready_at_unix_ms` (valid
+only when `state` is `probing` or `ready`): 0.5 s keeps a margin, while a Sonos
+anchored at the instant itself seats about 1 ms late. `mode=ntp` means
+readiness is not measurable for this session — legacy RAOP, or a PTP session
+that fell back to the NTP responder — so do not wait for it. `state=cold` can
+also persist indefinitely for a receiver past the timing engine's 64-peer
+limit, so keep a timeout. `FLUSH` and `START` re-arm the reporting for the next
+cycle.
 
 `state=stalled` means our clock has gone unanswered for 5 s — since the last
 probe if there ever was one, since connect if there was not. That is over four
