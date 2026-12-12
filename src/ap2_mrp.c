@@ -1226,20 +1226,29 @@ static void mrp_warn_unusable_command(const char *problem,
              body_len > shown ? "..." : "");
 }
 
-/* A shuffle or repeat tap carries no value: it names its command only by its
- * MRMediaRemoteCommand number, as a string under "modernMediaRemoteCommand"
- * (26 shuffle, 25 repeat), next to the mode it asks for. Other commands named
- * that way are not reported. */
-static bool mrp_parse_mode_command(const uint8_t *body, int body_len,
-                                   ap2_remote_command_t *command,
-                                   int64_t *command_value)
+/* A command without a value names itself only by its MRMediaRemoteCommand
+ * number, as a string under "modernMediaRemoteCommand". Transport commands
+ * (0 to 5) are read, and shuffle (26) and repeat (25) with the mode they ask
+ * for. Other numbers are not reported. */
+static bool mrp_parse_numbered_command(const uint8_t *body, int body_len,
+                                       ap2_remote_command_t *command,
+                                       int64_t *command_value)
 {
+    static const ap2_remote_command_t transport[] = {
+        AP2_REMOTE_COMMAND_PLAY, AP2_REMOTE_COMMAND_PAUSE,
+        AP2_REMOTE_COMMAND_PLAY_PAUSE, AP2_REMOTE_COMMAND_STOP,
+        AP2_REMOTE_COMMAND_NEXT, AP2_REMOTE_COMMAND_PREVIOUS,
+    };
     char modern[16];
     if (!ap2_bplist_get_root_string(body, (size_t)body_len,
                                     "modernMediaRemoteCommand",
                                     modern, sizeof(modern)))
         return false;
 
+    if (modern[0] >= '0' && modern[0] <= '5' && modern[1] == '\0') {
+        *command = transport[modern[0] - '0'];
+        return true;
+    }
     double mode = 0;
     if (strcmp(modern, "26") == 0) {
         bool found = ap2_bplist_find_number(body, (size_t)body_len,
@@ -1336,7 +1345,8 @@ static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
         *command_value =
             strcmp(value, "skpb") == 0 ? -interval_ms : interval_ms;
     } else
-        return mrp_parse_mode_command(body, body_len, command, command_value);
+        return mrp_parse_numbered_command(body, body_len, command,
+                                          command_value);
     return true;
 }
 
@@ -1373,7 +1383,7 @@ static void mrp_log_event_command_body(const char *header,
                       safe_content_type, body_len, safe_type, safe_value);
             return;
         }
-        /* A shuffle or repeat tap names its command by number only. */
+        /* A command without a value names itself by number only. */
         if (safe_type[0] && safe_modern[0]) {
             LOG_DEBUG("[MRP] event command content_type=%s content_length=%d "
                       "type=%s modern=%s",
