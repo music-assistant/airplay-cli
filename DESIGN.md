@@ -1117,6 +1117,11 @@ mode; each is reported, and the caller absorbs the repeats. A shuffle press
 arrives once. A repeat tap on the iPhone card reached the sender as nothing
 (one try).
 
+Play (0), pause (1), the play/pause toggle (2), stop (3), next (4) and
+previous (5) sent in that valueless form are reported as the same events as
+their `value` forms. A HomePod (AudioAccessory, audioOS 27.2.1) sent a Siri or
+touch pause without a `value`.
+
 An Apple TV that the session wakes from standby pauses it by itself as its TV
 switches on: once or twice, up to 26 s after the start (AppleTV14,1 and
 AppleTV18,1, tvOS 27.2.1); an iPhone sending to it pauses too. That pause is a

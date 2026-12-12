@@ -772,6 +772,49 @@ static void test_mode_commands(const uint8_t secret[KEY_SIZE])
     assert(capture.values[0] == -1);
 }
 
+/* A transport command without a value, named by its MRMediaRemoteCommand
+ * number only, is reported like its value form. Other numbers are not. */
+static void test_numbered_transport_commands(const uint8_t secret[KEY_SIZE])
+{
+    static const struct {
+        const char *modern;
+        int expected; /* -1: not reported */
+    } cases[] = {
+        {"0", AP2_REMOTE_COMMAND_PLAY},
+        {"1", AP2_REMOTE_COMMAND_PAUSE},
+        {"2", AP2_REMOTE_COMMAND_PLAY_PAUSE},
+        {"3", AP2_REMOTE_COMMAND_STOP},
+        {"4", AP2_REMOTE_COMMAND_NEXT},
+        {"5", AP2_REMOTE_COMMAND_PREVIOUS},
+        {"8", -1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t *body = NULL;
+        int body_len = build_modern_command_body(NULL, cases[i].modern, NULL,
+                                                 NULL, &body);
+        struct command_capture capture = run_seek_body(secret, body, body_len,
+                                                       NULL, 0);
+        free(body);
+        if (cases[i].expected < 0) {
+            assert(capture.count == 0);
+        } else {
+            assert(capture.count == 1);
+            assert(capture.commands[0] ==
+                   (ap2_remote_command_t)cases[i].expected);
+            assert(capture.values[0] == -1);
+        }
+    }
+
+    /* A value is read before the number. */
+    uint8_t *body = NULL;
+    int body_len = build_modern_command_body("paus", "0", NULL, NULL, &body);
+    struct command_capture capture = run_seek_body(secret, body, body_len,
+                                                   NULL, 0);
+    free(body);
+    assert(capture.count == 1);
+    assert(capture.commands[0] == AP2_REMOTE_COMMAND_PAUSE);
+}
+
 /* An Apple TV woken from standby by the session pauses it by itself as its TV
  * switches on: a pause without a sender this soon after attach is logged and
  * not reported. A pause with its sender, another bare command and a bare pause
@@ -976,6 +1019,7 @@ int main(void)
     test_skip_command(secret);
     test_stop_command(secret);
     test_mode_commands(secret);
+    test_numbered_transport_commands(secret);
     test_wake_pause(secret);
     test_controls_parse();
     test_mode_parse();
