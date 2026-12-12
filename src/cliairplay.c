@@ -85,6 +85,7 @@ typedef struct {
     char *cmdpipe;
     char *udn;
     char *client_name;      /* sending app's name on receiver screens */
+    char *client_app_id;    /* bundle ID of the sending app's iOS app */
 
     /* RAOP-specific */
     bool encrypt;
@@ -1790,6 +1791,7 @@ static int run_airplay2(cli_config_t *cfg)
     if (cfg->publish_ip)
         ap2cl_set_publish_ip(client, cfg->publish_ip);
     ap2cl_set_client_name(client, cfg->client_name);
+    ap2cl_set_client_app_id(client, cfg->client_app_id);
     ap2cl_set_ptp(client, cfg->route.ptp);
     if (cfg->splice_depth_ms > 0)
         ap2cl_set_splice_depth_ms(client, cfg->splice_depth_ms);
@@ -2336,6 +2338,23 @@ static bool client_name_valid(const char *name)
     return true;
 }
 
+/* A bundle ID takes ASCII letters, digits, '.' and '-' (CFBundleIdentifier),
+ * and Apple advises DNS name rules for its length. */
+#define CLIENT_APP_ID_MAX 255
+
+static bool client_app_id_valid(const char *app_id)
+{
+    size_t len = strlen(app_id);
+    if (len == 0 || len > CLIENT_APP_ID_MAX) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)app_id[i];
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '.' && c != '-')
+            return false;
+    }
+    return true;
+}
+
 static void print_usage(const char *name)
 {
     printf("cliairplay v%s - Unified AirPlay streaming CLI\n\n", CLIAIRPLAY_VERSION);
@@ -2361,6 +2380,9 @@ static void print_usage(const char *name)
     printf("  --client-name <name>       Name of the sending app, shown by receivers on\n");
     printf("                             their pairing prompt and until metadata arrives\n");
     printf("                             (default: " AP2_DEFAULT_CLIENT_NAME ")\n");
+    printf("  --client-app-id <id>       Bundle ID of the sending app's iOS app, which an\n");
+    printf("                             iPhone opens from its Control Center widget for\n");
+    printf("                             the receiver (default: none)\n");
     printf("  --samplerate <rate>        Sample rate (default: 44100)\n");
     printf("  --bitdepth <bits>          Bit depth: 16 or 24 (default: 16). 24-bit\n");
     printf("                             uses native AirPlay 2 ALAC (0x80000/0x200000)\n");
@@ -2465,6 +2487,7 @@ int main(int argc, char *argv[])
         {"cmdpipe",      required_argument, 0, 'C'},
         {"udn",          required_argument, 0, 'U'},
         {"client-name",  required_argument, 0, 1017},
+        {"client-app-id", required_argument, 0, 1018},
         {"samplerate",   required_argument, 0, 'r'},
         {"bitdepth",     required_argument, 0, 'b'},
         {"channels",     required_argument, 0, 'c'},
@@ -2528,6 +2551,7 @@ int main(int argc, char *argv[])
         case 'C': cfg.cmdpipe = optarg; break;
         case 'U': cfg.udn = optarg; break;
         case 1017: cfg.client_name = optarg; break;
+        case 1018: cfg.client_app_id = optarg; break;
         case 'r': cfg.sample_rate = atoi(optarg); break;
         case 'b': cfg.bit_depth = atoi(optarg); break;
         case 'c': cfg.channels = atoi(optarg); break;
@@ -2602,6 +2626,11 @@ int main(int argc, char *argv[])
     if (!client_name_valid(cfg.client_name)) {
         fprintf(stderr, "--client-name takes at most %d bytes and no control characters\n",
                 CLIENT_NAME_MAX);
+        return 1;
+    }
+    if (cfg.client_app_id && !client_app_id_valid(cfg.client_app_id)) {
+        fprintf(stderr, "--client-app-id takes 1 to %d ASCII letters, digits, '.' and '-'\n",
+                CLIENT_APP_ID_MAX);
         return 1;
     }
 

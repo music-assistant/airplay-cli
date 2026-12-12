@@ -325,6 +325,15 @@ test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT
 		rm -rf "$$pipe_dir"; \
 		$(call no_sanitizer_report,$$appletv_pk) && \
 		printf '%s\n' "$$appletv_pk" | grep -q 'detail="RAOP connect failed"'
+# --client-app-id takes a bundle ID and refuses anything else up front.
+	@app_id_ok="$$($(EXECUTABLE) --protocol raop --client-app-id \
+		io.music-assistant.mobile-client 127.0.0.1 2>&1 || true)"; \
+		app_id_bad="$$($(EXECUTABLE) --protocol raop --client-app-id \
+		com.example.my_app 127.0.0.1 2>&1 || true)"; \
+		$(call no_sanitizer_report,$$app_id_ok) && \
+		$(call no_sanitizer_report,$$app_id_bad) && \
+		printf '%s\n' "$$app_id_ok" | grep -q "Streaming requires --cmdpipe" && \
+		printf '%s\n' "$$app_id_bad" | grep -q -- "--client-app-id takes"
 
 $(RAOP_SESSION_TEST): tests/test_raop_session.c src/raop_session.c \
 		src/raop_session.h Makefile

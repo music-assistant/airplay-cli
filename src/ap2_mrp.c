@@ -167,6 +167,7 @@ struct ap2_mrp_ctx {
     char *auth_credentials;   /* 192-hex HAP creds (sidecar pair-verify) */
     char *dacp_id;            /* stable sender identifier */
     char *name;               /* advertised display name */
+    char *client_app_id;      /* NowPlayingClient bundle ID, NULL = none */
     char *session_uuid;       /* active AirPlay session */
     char *group_uuid;         /* active AirPlay group */
     char device_uuid[37];     /* stable UUID derived from dacp_id */
@@ -537,8 +538,7 @@ static bool mrp_envelope(mbuf *out, enum mrp_msg_type type,
 
 /* DEVICE_INFO_MESSAGE (ext 20). Must be the FIRST message on the channel or
  * the receiver will not respond (pyatv protocol.py). Values mirror what a
- * real sender advertises; com.apple.Music vs com.apple.TVRemote is a live
- * validation item (DESIGN.md §8). */
+ * real iPhone sender advertises (DESIGN.md §8). */
 static bool build_device_info(struct ap2_mrp_ctx *m, mbuf *out)
 {
     bool ok = true;
@@ -547,7 +547,7 @@ static bool build_device_info(struct ap2_mrp_ctx *m, mbuf *out)
     ok &= pb_put_string_field(&inner, 2, m->name);              /* name (required) */
     ok &= pb_put_string_field(&inner, 3, "iPhone");             /* localizedModelName */
     ok &= pb_put_string_field(&inner, 4, "21F90");              /* systemBuildVersion */
-    ok &= pb_put_string_field(&inner, 5, "com.apple.Music");    /* applicationBundleIdentifier */
+    ok &= pb_put_string_field(&inner, 5, "com.apple.mediaremoted"); /* applicationBundleIdentifier */
     ok &= pb_put_varint_field(&inner, 7, 1);                    /* protocolVersion */
     ok &= pb_put_varint_field(&inner, 8, 139);                  /* lastSupportedMessageType (captured from a real iPhone) */
     ok &= pb_put_bool_field(&inner, 9, true);                   /* supportsSystemPairing */
@@ -604,12 +604,15 @@ static bool build_client_updates_config(mbuf *out)
 
 /* MRNowPlayingClientCreateExternalRepresentation serializes this protobuf
  * directly. The same submessage is nested in SET_NOW_PLAYING_CLIENT on the
- * optional type-130 channel. */
+ * optional type-130 channel. Its bundle identifier (field 2), the app an
+ * iPhone opens from its Control Center widget for the receiver, is the
+ * caller's app id, left out without one. */
 static bool build_now_playing_client(struct ap2_mrp_ctx *m, mbuf *client)
 {
     bool ok = true;
     ok &= pb_put_varint_field(client, 1, (uint64_t)getpid());
-    ok &= pb_put_string_field(client, 2, "com.apple.Music");
+    if (m->client_app_id)
+        ok &= pb_put_string_field(client, 2, m->client_app_id);
     ok &= pb_put_string_field(client, 7, m->name);
     return ok;
 }
@@ -1171,6 +1174,13 @@ void ap2_mrp_set_repeat(struct ap2_mrp_ctx *m, ap2_remote_repeat_t mode)
     m->repeat = mode;
 }
 
+void ap2_mrp_set_client_app_id(struct ap2_mrp_ctx *m, const char *app_id)
+{
+    if (!m) return;
+    free(m->client_app_id);
+    m->client_app_id = app_id && *app_id ? mrp_strdup(app_id) : NULL;
+}
+
 static void mrp_emit_remote_command(
     struct ap2_mrp_ctx *m, ap2_remote_command_t command, int64_t value)
 {
@@ -1659,6 +1669,7 @@ void ap2_mrp_destroy(struct ap2_mrp_ctx *m)
     free(m->auth_credentials);
     free(m->dacp_id);
     free(m->name);
+    free(m->client_app_id);
     free(m->session_uuid);
     free(m->group_uuid);
     free(m->title);
