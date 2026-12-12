@@ -1117,6 +1117,14 @@ mode; each is reported, and the caller absorbs the repeats. A shuffle press
 arrives once. A repeat tap on the iPhone card reached the sender as nothing
 (one try).
 
+An Apple TV that the session wakes from standby pauses it by itself as its TV
+switches on: once or twice, up to 26 s after the start (AppleTV14,1 and
+AppleTV18,1, tvOS 27.2.1); an iPhone sending to it pauses too. That pause is a
+`paus` without `params`, so without the sender every real press carries; one in
+the first 30 s after the event channel attached is logged and not reported
+(`MRP_WAKE_PAUSE_WINDOW_MS`), while a later one, as when the TV is switched off
+during playback, is.
+
 **Type-130 remote-control channel — off by default.** A dedicated
 length-prefixed protobuf data channel (ChaCha20-Poly1305 with HKDF-SHA512
 DataStream keys derived from the pair-verify shared secret) exists for *inbound*
@@ -1305,8 +1313,11 @@ deny-list entry, not a policy retreat.
   HomeView, Apple TV and HomePod) and is a finite, non-negative number of
   seconds up to 10^7; otherwise a warning logs the payload in hex), and
   return encrypted
-  `200 OK` responses with echoed `CSeq`. Leaving this socket idle causes tvOS
-  to tear down a MediaRemote-active stream after roughly 30 seconds.
+  `200 OK` responses with echoed `CSeq`. A `paus` without `params` in the
+  first 30 s after attach is answered but only logged: an Apple TV woken from
+  standby sends it by itself as its TV switches on (§8). Leaving this socket
+  idle causes tvOS to tear down a MediaRemote-active stream after roughly 30
+  seconds.
 - **Single-stream flush-and-refill** — one reader thread drains the persistent
   stdin input into one bounded ring for the whole session, decoupled from
   network pacing. A warm seek/next is `ACTION=FLUSH`: it quiesces the audio

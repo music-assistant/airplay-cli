@@ -151,6 +151,7 @@ struct bp_raw_view {
     const uint8_t *data;
     size_t table_ofs;
     uint64_t num_objects;
+    uint64_t root_ref;
     uint8_t ofs_size;
     uint8_t ref_size;
 };
@@ -164,6 +165,7 @@ static bool bp_view_init(const uint8_t *data, size_t len, bp_raw_view *view)
     view->ofs_size = tr[6];
     view->ref_size = tr[7];
     view->num_objects = bp_read_be(tr + 8, 8);
+    view->root_ref = bp_read_be(tr + 16, 8);
     view->table_ofs = (size_t)bp_read_be(tr + 24, 8);
     if (!view->ofs_size || view->ofs_size > 8 ||
         !view->ref_size || view->ref_size > 8)
@@ -312,6 +314,14 @@ int ap2_bplist_get_root_string(const uint8_t *data, size_t len, const char *key,
         return 1;
     }
     return 0;
+}
+
+int ap2_bplist_has_root_key(const uint8_t *data, size_t len, const char *key)
+{
+    bp_raw_view view;
+    uint64_t value_ref;
+    return key && bp_view_init(data, len, &view) &&
+           bp_dict_find_value_ref(&view, view.root_ref, key, &value_ref);
 }
 
 int ap2_bplist_find_uint(const uint8_t *data, size_t len, const char *key, uint64_t *out)

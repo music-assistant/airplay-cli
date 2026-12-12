@@ -207,6 +207,7 @@ struct ap2_mrp_ctx {
     int event_sock;
     _Atomic bool event_connected;
     bool event_attached;
+    uint64_t event_attached_ms;          /* ap2_io_monotonic_ms() at attach */
     uint8_t event_out_key[MRP_KEY_SIZE]; /* Events-Read-Encryption-Key */
     uint8_t event_in_key[MRP_KEY_SIZE];  /* Events-Write-Encryption-Key */
     uint64_t event_out_counter;
@@ -1340,6 +1341,29 @@ static bool mrp_parse_remote_command(const uint8_t *body, int body_len,
     return true;
 }
 
+/* An Apple TV woken from standby by the session pauses it by itself as its TV
+ * switches on: a pause without "params", so without a sender, up to 26 s after
+ * the start (AppleTV14,1 and AppleTV18,1, tvOS 27.2.1). One within this window
+ * after the event channel attached is ignored; a later one (the TV switched
+ * off) is reported. */
+#define MRP_WAKE_PAUSE_WINDOW_MS 30000
+
+/* True for the Apple TV's own pause after a wake from standby
+ * (MRP_WAKE_PAUSE_WINDOW_MS), which is logged as ignored. */
+static bool mrp_ignore_wake_pause(struct ap2_mrp_ctx *m,
+                                  ap2_remote_command_t command,
+                                  const uint8_t *body, int body_len)
+{
+    if (command != AP2_REMOTE_COMMAND_PAUSE) return false;
+    uint64_t since_attach_ms = ap2_io_monotonic_ms() - m->event_attached_ms;
+    if (since_attach_ms >= MRP_WAKE_PAUSE_WINDOW_MS ||
+        ap2_bplist_has_root_key(body, (size_t)body_len, "params"))
+        return false;
+    LOG_INFO("[MRP] ignored a pause without a sender %llu ms after the start",
+             (unsigned long long)since_attach_ms);
+    return true;
+}
+
 static void mrp_log_event_command_body(const char *header,
                                       const uint8_t *body, int body_len)
 {
@@ -1461,7 +1485,8 @@ static bool mrp_process_event_requests(struct ap2_mrp_ctx *m)
             const uint8_t *body = m->event_plain + off + header_len;
             have_remote_command =
                 mrp_parse_remote_command(body, content_len, &remote_command,
-                                         &remote_value);
+                                         &remote_value) &&
+                !mrp_ignore_wake_pause(m, remote_command, body, content_len);
             if (*loglevel >= lDEBUG)
                 mrp_log_event_command_body(header, body, content_len);
         }
@@ -1657,6 +1682,7 @@ bool ap2_mrp_attach_events(struct ap2_mrp_ctx *m, int event_sock)
     m->event_sock = event_sock;
     atomic_store(&m->event_connected, true);
     m->event_attached = true;
+    m->event_attached_ms = ap2_io_monotonic_ms();
     m->event_out_counter = 0;
     m->event_in_counter = 0;
     m->event_rx_enc_len = 0;
@@ -2385,3 +2411,12 @@ bool ap2_mrp_build_nowplayingclient_command(struct ap2_mrp_ctx *m,
     *out_len = len;
     return true;
 }
+
+#ifdef AP2_TESTING
+/* Move the event channel's attach time `ms` back, as if it had been open that
+ * much longer. */
+void ap2_mrp_test_age_event_channel(struct ap2_mrp_ctx *m, uint64_t ms)
+{
+    m->event_attached_ms -= ms;
+}
+#endif

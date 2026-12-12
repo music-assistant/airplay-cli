@@ -27,6 +27,8 @@ struct command_capture {
 static log_level test_log_level = lSILENCE;
 log_level *loglevel = &test_log_level;
 
+void ap2_mrp_test_age_event_channel(struct ap2_mrp_ctx *m, uint64_t ms);
+
 static void capture_remote_command(
     ap2_remote_command_t command, int64_t value, void *userdata)
 {
@@ -317,6 +319,21 @@ static void send_request(int fd, const uint8_t key[KEY_SIZE],
     assert(write(fd, encrypted, (size_t)encrypted_len) == encrypted_len);
 }
 
+/* Send a command with its sender under "params", as a real press carries it. */
+static void send_param_request(int fd, const uint8_t key[KEY_SIZE],
+                               uint64_t counter, int cseq, const char *value)
+{
+    uint8_t *body = NULL;
+    int body_len = build_param_command_body(
+        value, "kMRMediaRemoteOptionSenderID",
+        ap2_pl_string("SenderDevice = <Apple TV>"), &body);
+    uint8_t encrypted[1200];
+    int encrypted_len = build_event_request(
+        encrypted, sizeof(encrypted), key, counter, cseq, body, body_len);
+    free(body);
+    assert(write(fd, encrypted, (size_t)encrypted_len) == encrypted_len);
+}
+
 static void read_response(int fd, const uint8_t key[KEY_SIZE],
                           uint64_t counter, int cseq)
 {
@@ -431,7 +448,7 @@ static void test_transient_kdf_secret(void)
     ap2_mrp_set_remote_command_callback(mrp, capture_remote_command, &capture);
     assert(ap2_mrp_attach_events(mrp, sockets[0]));
     send_request(sockets[1], receiver_key, 0, 1, "nitm");
-    send_request(sockets[1], receiver_key, 1, 2, "paus");
+    send_param_request(sockets[1], receiver_key, 1, 2, "paus");
     ap2_mrp_tick(mrp);
     read_response(sockets[1], sender_key, 0, 1);
     read_response(sockets[1], sender_key, 1, 2);
@@ -755,6 +772,60 @@ static void test_mode_commands(const uint8_t secret[KEY_SIZE])
     assert(capture.values[0] == -1);
 }
 
+/* An Apple TV woken from standby by the session pauses it by itself as its TV
+ * switches on: a pause without a sender this soon after attach is logged and
+ * not reported. A pause with its sender, another bare command and a bare pause
+ * after that window (the TV switched off) are reported. */
+static void test_wake_pause(const uint8_t secret[KEY_SIZE])
+{
+    uint8_t receiver_key[KEY_SIZE], sender_key[KEY_SIZE];
+    derive_key(secret, "Events-Write-Encryption-Key", receiver_key);
+    derive_key(secret, "Events-Read-Encryption-Key", sender_key);
+    int sockets[2];
+    struct timeval timeout = {.tv_sec = 2};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    assert(setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO,
+                      &timeout, sizeof(timeout)) == 0);
+    struct command_capture capture = {0};
+    struct ap2_mrp_ctx *mrp = create_mrp_with_callback(
+        secret, sockets[0], capture_remote_command, &capture);
+
+    int saved_stderr = dup(STDERR_FILENO);
+    FILE *log_capture = tmpfile();
+    assert(saved_stderr >= 0 && log_capture);
+    assert(dup2(fileno(log_capture), STDERR_FILENO) >= 0);
+    test_log_level = lINFO;
+    send_request(sockets[1], receiver_key, 0, 1, "paus");
+    send_param_request(sockets[1], receiver_key, 1, 2, "paus");
+    send_request(sockets[1], receiver_key, 2, 3, "play");
+    ap2_mrp_tick(mrp);
+    fflush(stderr);
+    test_log_level = lSILENCE;
+    assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    close(saved_stderr);
+    assert(fseek(log_capture, 0, SEEK_SET) == 0);
+    char logs[8192];
+    size_t logs_len = fread(logs, 1, sizeof(logs) - 1, log_capture);
+    logs[logs_len] = '\0';
+    fclose(log_capture);
+    for (int i = 0; i < 3; i++)
+        read_response(sockets[1], sender_key, (uint64_t)i, i + 1);
+    assert(capture.count == 2);
+    assert(capture.commands[0] == AP2_REMOTE_COMMAND_PAUSE);
+    assert(capture.commands[1] == AP2_REMOTE_COMMAND_PLAY);
+    assert(strstr(logs, "[MRP] ignored a pause without a sender"));
+
+    ap2_mrp_test_age_event_channel(mrp, 30000);
+    send_request(sockets[1], receiver_key, 3, 4, "paus");
+    ap2_mrp_tick(mrp);
+    read_response(sockets[1], sender_key, 3, 4);
+    assert(capture.count == 3);
+    assert(capture.commands[2] == AP2_REMOTE_COMMAND_PAUSE);
+
+    ap2_mrp_destroy(mrp);
+    close(sockets[1]);
+}
+
 /* CONTROLS= names the commands a caller acts on, with the names the events
  * carry. A name that cannot be offered (a skip, a toggle, a typo) is reported
  * while the others still count. */
@@ -905,6 +976,7 @@ int main(void)
     test_skip_command(secret);
     test_stop_command(secret);
     test_mode_commands(secret);
+    test_wake_pause(secret);
     test_controls_parse();
     test_mode_parse();
 
@@ -930,7 +1002,9 @@ int main(void)
     ap2_mrp_tick(mrp);
     assert(write(sockets[1], encrypted + 1,
                  (size_t)(encrypted_len - 1)) == encrypted_len - 1);
-    send_request(sockets[1], receiver_key, 1, 43, "paus");
+    /* With its sender: a bare pause this soon after attach is ignored
+     * (test_wake_pause). */
+    send_param_request(sockets[1], receiver_key, 1, 43, "paus");
     ap2_mrp_tick(mrp);
     read_response(sockets[1], sender_key, 0, 42);
     read_response(sockets[1], sender_key, 1, 43);

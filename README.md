@@ -40,7 +40,10 @@ Protocol and architecture detail lives in `DESIGN.md`; open work in `TODO.md`.
   stop button is reported as `[EVENT] remote command=stop`, its shuffle and
   repeat buttons as `[EVENT] remote command=shuffle enabled=<0|1>` and
   `[EVENT] remote command=repeat mode=<off|one|all>` (a tap without a usable
-  mode is logged as a warning carrying the payload in hex).
+  mode is logged as a warning carrying the payload in hex). An Apple TV that
+  the session wakes from standby pauses it by itself as its TV switches on:
+  such a pause, one without a sender, is logged and not reported in the first
+  30 s; a later one (the TV switched off) is reported.
 - **PTP timing**: an in-process gPTP-dialect grandmaster engine, plus a
   shared-clock daemon mode (`--ptp-daemon`/`--ptp-shared`) for multi-room.
 - **Route auto-selection** (`--protocol auto`): the binary picks RAOP vs
