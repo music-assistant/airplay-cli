@@ -551,8 +551,8 @@ Per path:
   latency after the flush (one latency after the last start or resume when
   that runs further). A START after a FLUSH has to land beyond it: a T inside
   it is corrected forward like any infeasible T. An un-pause re-sends the
-  paused backlog on its own stamps, which the receiver plays, so it keeps the
-  minimum lead.
+  paused backlog first and the receiver plays it (measured on
+  shairport-sync), so it keeps the minimum lead.
   `warm_lead_ms` on the `[STATUS] latency` line is that lead from the flush
   on: the latency (2250 ms by default; more when the receiver declares a
   longer `Audio-Latency`) plus two chunks of margin.

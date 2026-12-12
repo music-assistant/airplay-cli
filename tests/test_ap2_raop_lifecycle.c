@@ -432,6 +432,30 @@ static bool test_compat_start_clears_flushed_head(void)
     return true;
 }
 
+/* A flush right after the first START names the head of that start, which
+ * can lie further out than one latency from the flush. */
+static bool test_compat_flush_after_first_start_clears_its_head(void)
+{
+    reset_mock();
+    mock.connect_results[0] = true;
+    mock.connect_result_count = 1;
+
+    struct ap2cl_s *client = create_test_client();
+    CHECK(client != NULL);
+    CHECK(ap2cl_connect(client));
+    const uint64_t now_ms = 1700000000000ULL;
+    uint64_t at_ms = 0;
+    CHECK(ap2cl_start(client, now_ms + 3000, &at_ms) == AP2_COMMIT_OK);
+    CHECK(at_ms == now_ms + 3000);
+
+    CHECK(ap2cl_flush(client));
+    CHECK(ap2cl_resume(client, now_ms + 266 + 150, &at_ms) == AP2_COMMIT_OK);
+    CHECK(at_ms >= now_ms + 3000 + 15 + 200);
+
+    CHECK(ap2cl_destroy(client));
+    return true;
+}
+
 /* The RAOP-compatible flow is only as healthy as libraop's channel. */
 static bool test_compat_control_health(void)
 {
@@ -593,6 +617,7 @@ int main(void)
         !test_final_cleanup_order() ||
         !test_standby_reuses_raop_compatible_connection() ||
         !test_compat_start_clears_flushed_head() ||
+        !test_compat_flush_after_first_start_clears_its_head() ||
         !test_compat_control_health() ||
         !test_compat_volume_db() ||
         !test_compat_teardown_and_receiver_closed())

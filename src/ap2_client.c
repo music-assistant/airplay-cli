@@ -3504,6 +3504,7 @@ static void ap2_raop_session_cleanup(struct ap2cl_s *p)
     ap2_raop_head_reset(p);
     p->raop_rtsp = NULL;
     if (p->raopcl) {
+        raop_session_forget(p->raopcl);
         raopcl_destroy(p->raopcl);
         p->raopcl = NULL;
     }
@@ -4156,8 +4157,7 @@ ap2_commit_result_t ap2cl_start(struct ap2cl_s *p, uint64_t start_unix_ms,
     }
     if (!p->raopcl) return AP2_COMMIT_FAILED;
     ap2_raop_head_reset(p);
-    int latency = raopcl_latency(p->raopcl);
-    raopcl_start_at(p->raopcl, ntp_start - TS2NTP(latency, p->format.sample_rate));
+    raop_session_start_audible(p->raopcl, ntp_start);
     p->state = AP2_STREAMING;
     return AP2_COMMIT_OK;
 }

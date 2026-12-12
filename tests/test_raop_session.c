@@ -272,6 +272,16 @@ int main(void)
            AP2_COMMIT_OK);
     assert(at_ms >= flush_ms + 30000 + 200 + 2265 + 200);
 
+    /* A forgotten client keeps no line: a new client at the same address
+     * starts at the minimum lead. */
+    mock_now = unix_ms_to_ntp(flush_ms + 40000);
+    client.state = RAOP_STREAMING;
+    assert(raop_session_flush(&client));
+    raop_session_forget(&client);
+    assert(raop_session_start_at(&client, flush_ms + 40000 + 500, &at_ms) ==
+           AP2_COMMIT_OK);
+    assert(at_ms == flush_ms + 40000 + 500);
+
     /* The warm lead follows the latency libraop runs with, at either rate. */
     client.latency = 11025;
     assert(raop_session_warm_lead_ms(&client) == 266);

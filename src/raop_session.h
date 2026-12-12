@@ -46,6 +46,15 @@ bool raop_session_pause(struct raopcl_s *client);
 /* Resume a paused stream without discarding libraop's retained backlog. */
 bool raop_session_resume(struct raopcl_s *client);
 
+/* Start the stream with its first frame audible at audible_ntp, an instant
+ * the caller has already resolved (the RAOP-compatible flow's first START),
+ * so a later flush names the head that start runs to. */
+bool raop_session_start_audible(struct raopcl_s *client, uint64_t audible_ntp);
+
+/* Forget the flush line of a client that is about to be destroyed, so a new
+ * client at the same address starts without it. */
+void raop_session_forget(struct raopcl_s *client);
+
 /* Minimum lead (ms) from now that a START after a FLUSH needs to be honored
  * exactly: libraop sends one latency ahead of the audible position, and the
  * receiver drops audio stamped below the head the flush named. 0 without a

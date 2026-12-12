@@ -186,14 +186,25 @@ bool raop_session_resume(struct raopcl_s *client)
     raop_state_t state = raopcl_state(client);
     if (state != RAOP_FLUSHED && state != RAOP_STREAMING) return false;
 
-    /* The re-sent backlog continues the paused stamps and the receiver plays
-     * it, so an un-pause is not held above the pause's flush line. libraop
-     * re-sends up to one latency of it, so its head runs that far beyond the
-     * start. */
+    /* The receiver plays the backlog libraop re-sends on an un-pause
+     * (measured on shairport-sync), so an un-pause is not held above the
+     * pause's flush line. That backlog is up to one latency long, so its head
+     * runs that far beyond the start. */
     uint64_t audible_ntp =
         raopcl_get_ntp(NULL) + MS2NTP(RAOP_SESSION_MIN_START_LEAD_MS);
     return start_audible_at(client, audible_ntp,
                             audible_ntp + latency_ntp(client));
+}
+
+bool raop_session_start_audible(struct raopcl_s *client, uint64_t audible_ntp)
+{
+    if (!client) return false;
+    return start_audible_at(client, audible_ntp, audible_ntp);
+}
+
+void raop_session_forget(struct raopcl_s *client)
+{
+    if (g_flush.client == client) g_flush.client = NULL;
 }
 
 int raop_session_warm_lead_ms(struct raopcl_s *client)
