@@ -2196,10 +2196,11 @@ static void *run_command_peer(void *arg)
         if (length_header)
             content_length = strtol(length_header + 18, NULL, 10);
         uint32_t rtptime = 0;
-        char *rtp_info = strstr((char *)buffer, "\r\nRTP-Info: rtptime=");
+        char *rtp_info = strstr((char *)buffer, "\r\nRTP-Info: ");
+        char *rtptime_field = rtp_info ? strstr(rtp_info, "rtptime=") : NULL;
         bool has_rtptime =
-            rtp_info && rtp_info < body_start &&
-            sscanf(rtp_info, "\r\nRTP-Info: rtptime=%u", &rtptime) == 1;
+            rtptime_field && rtptime_field < body_start &&
+            sscanf(rtptime_field, "rtptime=%u", &rtptime) == 1;
         if (content_length < 0 || content_length > COMMAND_PEER_BODY_MAX ||
             header_len + (size_t)content_length > sizeof(buffer) - 1) {
             peer->ok = false;
@@ -3589,6 +3590,158 @@ static void test_raopcl_long_metadata_text(void)
     assert(close(peer->fd) == 0);
     free(peer);
     puts("raopcl long metadata text tests passed");
+}
+
+/* A loopback UDP socket standing in for one of a receiver's RTP ports. */
+static int bind_loopback_udp(uint16_t *port)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    assert(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+    *port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static void drain_datagrams(int fd)
+{
+    uint8_t pkt[2048];
+    while (recv(fd, pkt, sizeof(pkt), MSG_DONTWAIT) > 0) {
+    }
+}
+
+/* RTP timestamp of the next packet on the fake receiver's audio port, which
+ * must open a stream (marker bit set). */
+static uint32_t read_first_audio_rtptime(int fd)
+{
+    uint8_t pkt[2048];
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    assert(poll(&pfd, 1, 2000) == 1);
+    assert(recv(fd, pkt, sizeof(pkt), 0) > 12);
+    assert(pkt[0] == 0x80 && pkt[1] == 0xe0);
+    return (uint32_t)pkt[4] << 24 | (uint32_t)pkt[5] << 16 |
+           (uint32_t)pkt[6] << 8 | pkt[7];
+}
+
+/* Send count chunks of silence the way the audio loop does: one per slot
+ * raopcl_accept_frames grants. */
+static void raopcl_feed(struct raopcl_s *raopcl, int count)
+{
+    static uint8_t silence[352 * 4];
+    uint64_t playtime;
+    for (int sent = 0, waits = 0; sent < count;) {
+        if (raopcl_accept_frames(raopcl)) {
+            assert(raopcl_send_chunk(raopcl, silence, 352, &playtime));
+            sent++;
+        } else {
+            assert(++waits < 2000);
+            usleep(1000);
+        }
+    }
+}
+
+/* A receiver drops everything below a FLUSH's rtptime (shairport-sync). A
+ * restart after a seek or a pause, commanded less than one latency out, still
+ * puts its first audio right on that line, behind a sync packet that maps it
+ * to the commanded instant (patches/libraop-raop_client.patch). */
+static void test_raopcl_restart_after_flush_on_the_line(void)
+{
+    uint16_t port = 0, audio_port = 0, ctrl_port = 0;
+    int audio = bind_loopback_udp(&audio_port);
+    int ctrl = bind_loopback_udp(&ctrl_port);
+    char setup_headers[160];
+    snprintf(setup_headers, sizeof(setup_headers),
+             "Transport: RTP/AVP/UDP;unicast;mode=record;server_port=%u;"
+             "control_port=%u;timing_port=6002\r\nSession: 1\r\n",
+             audio_port, ctrl_port);
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = listen_loopback(&port);
+    /* ANNOUNCE, SETUP, RECORD, FLUSH (seek), FLUSH (pause), FLUSH, TEARDOWN */
+    peer->expected_requests = 7;
+    peer->setup_headers = setup_headers;
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_accepting_command_peer,
+                          peer) == 0);
+
+    struct in_addr any = {.s_addr = htonl(INADDR_ANY)};
+    struct in_addr loopback = {.s_addr = htonl(INADDR_LOOPBACK)};
+    struct raopcl_s *raopcl = raopcl_create(
+        any, 0, 0, "0011223344556677", "1", RAOP_ALAC_RAW, 352, 88200,
+        RAOP_CLEAR, false, "", NULL, "0,1", "0,1,2", NULL, 44100, 16, 2, -144.0f);
+    assert(raopcl);
+    assert(raop_rtsp_claim());
+    assert(raopcl_connect(raopcl, loopback, port, false));
+    const uint64_t latency_ntp = TS2NTP(raopcl_latency(raopcl), 44100);
+    raopcl_feed(raopcl, 20);
+
+    /* Seek as raop_session does: stop, flush, start 500 ms out, which puts
+     * the start 1.75 s (latency minus lead) below the flushed head. */
+    raopcl_stop(raopcl);
+    assert(raopcl_flush(raopcl));
+    drain_datagrams(audio);
+    drain_datagrams(ctrl);
+    uint64_t restart_ntp = raopcl_get_ntp(NULL);
+    uint64_t start_ntp = restart_ntp + MS2NTP(500) - latency_ntp;
+    assert(raopcl_start_at(raopcl, start_ntp));
+    bool held_with_sync = false;
+    for (int waits = 0; !raopcl_accept_frames(raopcl); waits++) {
+        assert(waits < 2000);
+        struct pollfd pfd = {.fd = ctrl, .events = POLLIN};
+        if (poll(&pfd, 1, 0) == 1) held_with_sync = true;
+        usleep(1000);
+    }
+    uint64_t released_ntp = raopcl_get_ntp(NULL);
+    raopcl_feed(raopcl, 10);
+    uint32_t seek_rtptime = read_first_audio_rtptime(audio);
+    /* skip a periodic sync (0x80) that raced the flush */
+    ntp_sync_t sync;
+    do sync = read_ntp_sync(ctrl);
+    while (sync.header != 0x90);
+
+    /* Pause and resume 200 ms out as raop_session does: the resume re-sends
+     * the backlog from one chunk before its start. */
+    raopcl_pause(raopcl);
+    assert(raopcl_flush(raopcl));
+    drain_datagrams(audio);
+    assert(raopcl_start_at(raopcl,
+                           raopcl_get_ntp(NULL) + MS2NTP(200) - latency_ntp));
+    raopcl_feed(raopcl, 1);
+    uint32_t resume_rtptime = read_first_audio_rtptime(audio);
+
+    assert(raopcl_destroy(raopcl));
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    assert(peer->request_count == 7);
+    const command_peer_request_t *seek_flush = &peer->requests[3];
+    const command_peer_request_t *pause_flush = &peer->requests[4];
+    assert(strcmp(seek_flush->method, "FLUSH") == 0 && seek_flush->has_rtptime);
+    assert(strcmp(pause_flush->method, "FLUSH") == 0 && pause_flush->has_rtptime);
+
+    /* The first audio after each restart is on the flushed line, not below. */
+    assert(seek_rtptime == seek_flush->rtptime);
+    assert(resume_rtptime == pause_flush->rtptime);
+
+    /* The sync for the moved timeline came 50 ms (less rounding) ahead of the
+     * audio and maps its first frame to the commanded start. */
+    assert(held_with_sync);
+    assert(released_ntp - restart_ntp >= MS2NTP(49));
+    assert(sync.head == seek_rtptime);
+    assert(sync.head - sync.announced == 88200);
+    int64_t off = (int64_t)NTP2TS(sync.ntp, 44100) -
+                  (int64_t)NTP2TS(start_ntp, 44100);
+    assert(off >= -1 && off <= 0);
+
+    assert(close(peer->fd) == 0);
+    assert(close(audio) == 0);
+    assert(close(ctrl) == 0);
+    free(peer);
+    puts("raopcl restart after flush on the line tests passed");
 }
 
 #define RAOP_PAIRING_SECRET \
@@ -5128,6 +5281,7 @@ int main(int argc, char **argv)
     test_native_volume();
     test_raopcl_metadata_before_first_frame_on_stream_timeline();
     test_raopcl_long_metadata_text();
+    test_raopcl_restart_after_flush_on_the_line();
     test_raopcl_connect_failure_teardown();
     test_raopcl_user_agent();
     test_rtspcl_connect_refused();
