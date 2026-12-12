@@ -857,6 +857,143 @@ static bool test_supportedcommands_controls(void)
     return true;
 }
 
+/* Read the protobuf varint at *pos, advancing past it. */
+static bool pb_read_varint(const uint8_t *data, size_t len, size_t *pos,
+                           uint64_t *out)
+{
+    *out = 0;
+    for (unsigned shift = 0; shift < 64 && *pos < len; shift += 7) {
+        uint8_t b = data[(*pos)++];
+        *out |= (uint64_t)(b & 0x7F) << shift;
+        if (!(b & 0x80)) return true;
+    }
+    return false;
+}
+
+/* The bytes of length-delimited field `field` of a protobuf message. */
+static bool pb_find_bytes(const uint8_t *msg, size_t len, uint32_t field,
+                          const uint8_t **out, size_t *out_len)
+{
+    size_t pos = 0;
+    uint64_t key, value;
+    while (pos < len) {
+        if (!pb_read_varint(msg, len, &pos, &key)) return false;
+        switch (key & 7) {
+        case 0:
+            if (!pb_read_varint(msg, len, &pos, &value)) return false;
+            break;
+        case 1:
+            pos += 8;
+            break;
+        case 5:
+            pos += 4;
+            break;
+        case 2:
+            if (!pb_read_varint(msg, len, &pos, &value) || value > len - pos)
+                return false;
+            if (key >> 3 == field) {
+                *out = msg + pos;
+                *out_len = (size_t)value;
+                return true;
+            }
+            pos += (size_t)value;
+            break;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Whether string field `field` of a protobuf message is `value`. */
+static bool pb_string_is(const uint8_t *msg, size_t len, uint32_t field,
+                         const char *value)
+{
+    const uint8_t *s = NULL;
+    size_t n = 0;
+    return pb_find_bytes(msg, len, field, &s, &n) && n == strlen(value) &&
+           memcmp(s, value, n) == 0;
+}
+
+/* The origin registration names the application and the system media app as
+ * a real iPhone does: MediaRemote's daemon and Music. */
+static bool test_deviceinfo_identity(void)
+{
+    struct ap2_mrp_ctx *mrp = ap2_mrp_create(
+        "127.0.0.1", 7000, NULL, "0011223344556677", "Test sender",
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222", NULL, 0);
+    CHECK(mrp != NULL);
+    uint8_t *body = NULL;
+    int body_len = 0;
+    CHECK(ap2_mrp_build_deviceinfo_command(mrp, &body, &body_len));
+
+    /* params.data: the varint-length-prefixed ProtocolMessage, whose field
+     * 20 is the DeviceInfoMessage. */
+    const uint8_t *data = NULL, *info = NULL;
+    size_t data_len = 0, info_len = 0, pos = 0;
+    uint64_t msg_len = 0;
+    CHECK(ap2_bplist_find_data(body, (size_t)body_len, "data",
+                               &data, &data_len));
+    CHECK(pb_read_varint(data, data_len, &pos, &msg_len));
+    CHECK(msg_len == data_len - pos);
+    CHECK(pb_find_bytes(data + pos, data_len - pos, 20, &info, &info_len));
+    CHECK(pb_string_is(info, info_len, 5, "com.apple.mediaremoted"));
+    CHECK(pb_string_is(info, info_len, 12, "com.apple.Music"));
+    free(body);
+
+    ap2_mrp_destroy(mrp);
+    puts("MRP device info identity tests passed");
+    return true;
+}
+
+/* The now-playing client names the caller's app as its bundle identifier, and
+ * none without one; its display name stays the sender name. */
+static bool test_nowplayingclient_app_id(void)
+{
+    struct ap2_mrp_ctx *mrp = ap2_mrp_create(
+        "127.0.0.1", 7000, NULL, "0011223344556677", "Test sender",
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222", NULL, 0);
+    CHECK(mrp != NULL);
+    static const char app_id[] = "io.music-assistant.mobile-client";
+    uint8_t *body = NULL;
+    int body_len = 0;
+    const uint8_t *client = NULL, *bundle = NULL;
+    size_t client_len = 0, bundle_len = 0;
+
+    /* Until the caller names its app: no bundle identifier. */
+    CHECK(ap2_mrp_build_nowplayingclient_command(mrp, &body, &body_len));
+    CHECK(bytes_contain_string(body, (size_t)body_len,
+                               "updateMRNowPlayingClient"));
+    CHECK(ap2_bplist_find_data(body, (size_t)body_len, "mrNowPlayingClient",
+                               &client, &client_len));
+    CHECK(!pb_find_bytes(client, client_len, 2, &bundle, &bundle_len));
+    CHECK(pb_string_is(client, client_len, 7, "Test sender"));
+    free(body);
+
+    ap2_mrp_set_client_app_id(mrp, app_id);
+    CHECK(ap2_mrp_build_nowplayingclient_command(mrp, &body, &body_len));
+    CHECK(ap2_bplist_find_data(body, (size_t)body_len, "mrNowPlayingClient",
+                               &client, &client_len));
+    CHECK(pb_string_is(client, client_len, 2, app_id));
+    CHECK(pb_string_is(client, client_len, 7, "Test sender"));
+    free(body);
+
+    /* An empty app id names none again. */
+    ap2_mrp_set_client_app_id(mrp, "");
+    CHECK(ap2_mrp_build_nowplayingclient_command(mrp, &body, &body_len));
+    CHECK(ap2_bplist_find_data(body, (size_t)body_len, "mrNowPlayingClient",
+                               &client, &client_len));
+    CHECK(!pb_find_bytes(client, client_len, 2, &bundle, &bundle_len));
+    CHECK(pb_string_is(client, client_len, 7, "Test sender"));
+    free(body);
+
+    ap2_mrp_destroy(mrp);
+    puts("MRP now-playing client app id tests passed");
+    return true;
+}
+
 typedef struct {
     ap2_mrp_serial_t serial;
     atomic_int active;
@@ -933,6 +1070,8 @@ int main(int argc, char **argv)
         !test_set_track_duration_keep() ||
         !test_supportedcommands_scrubbable_seek() ||
         !test_supportedcommands_controls() ||
+        !test_deviceinfo_identity() ||
+        !test_nowplayingclient_app_id() ||
         !test_push_result_scope())
         return 1;
     for (int i = 1; i < argc; i++) {

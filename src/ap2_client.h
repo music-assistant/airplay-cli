@@ -615,6 +615,11 @@ void ap2cl_set_publish_ip(struct ap2cl_s *p, const char *ip);
  * the device info carries no name. */
 void ap2cl_set_client_name(struct ap2cl_s *p, const char *name);
 
+/* Set the bundle ID of the sending app's iOS app, named on the MRP now-playing
+ * channel: an iPhone opens that app from its Control Center widget for the
+ * receiver. */
+void ap2cl_set_client_app_id(struct ap2cl_s *p, const char *app_id);
+
 /* Return the requested format and the /info-advertised format capabilities
  * (populated by the native flow's GET /info; zeroed otherwise). */
 void ap2cl_format_capabilities(struct ap2cl_s *p,

@@ -853,13 +853,22 @@ connect the sender emits the initial sequence from AirPlaySender's
 
 1. **DEVICE_INFO** — `type=None`, body `{params:{data:<protobuf>}}` carrying an
    MRP DEVICE_INFO protobuf that registers the now-playing origin
-   (`lastSupportedMessageType=139`; a Music/iPhone identity profile; the active
-   audio SETUP's session and group UUIDs in fields 41/42). Posted first.
+   (`lastSupportedMessageType=139`; an iPhone identity as a real iPhone sends
+   it, with `applicationBundleIdentifier` `com.apple.mediaremoted` and
+   `systemMediaApplication` `com.apple.Music`; the active audio SETUP's
+   session and group UUIDs in fields 41/42). Posted first.
 2. **`updateMRNowPlayingInfo`** — the now-playing metadata (envelope below).
 3. **`updateMRSupportedCommands`** — the transport controls advertised.
 4. **`updateMRPlaybackState`** — explicit Playing / Paused / Stopped.
 5. **`updateMRNowPlayingClient`** — the serialized `NowPlayingClient` external
-   representation the receiver expects.
+   representation the receiver expects. Its bundle identifier is the caller's
+   `--client-app-id`, left out without one: the app an iPhone opens when its
+   Control Center widget for the receiver is tapped. Measured with an Apple TV
+   and an iPhone (2026-12-12): the ID of an installed app opens that app (so
+   `com.apple.Music` opens Apple Music, whose controls don't reach this
+   sender), and one that isn't installed opens nothing. Without an ID, the
+   iPhone opened the app the session just before had named. The Apple TV's
+   own player screen looks the same in every case.
 
 Playback state is re-sent on every start/pause/resume/stop and now-playing on
 every metadata/progress/artwork change — all caller-driven; nothing on this

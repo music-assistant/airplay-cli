@@ -228,6 +228,7 @@ struct ap2cl_s {
     char *iface;
     char *publish_ip;         /* address we advertise to the device (multi-homed) */
     char *client_name;        /* sending app's name (--client-name), NULL if unset */
+    char *client_app_id;      /* iOS bundle ID (--client-app-id), NULL if unset */
     struct in_addr bind_addr; /* resolved local bind address (INADDR_ANY if none) */
     char *secret;
     char *password;
@@ -1814,6 +1815,7 @@ static void ap2_native_setup_mrp(struct ap2cl_s *p)
     ap2_mrp_set_controls(p->mrp, p->mrp_controls);
     ap2_mrp_set_shuffle(p->mrp, p->mrp_shuffle);
     ap2_mrp_set_repeat(p->mrp, p->mrp_repeat);
+    ap2_mrp_set_client_app_id(p->mrp, p->client_app_id);
     if (!ap2_mrp_attach_events(p->mrp, p->events_sock)) {
         LOG_WARN("[MRP] event-channel attach failed; degrading to no-MRP");
         ap2_mrp_destroy(p->mrp);
@@ -3574,7 +3576,7 @@ bool ap2cl_destroy(struct ap2cl_s *p)
     if (p->ctrl_sock >= 0) close(p->ctrl_sock);
     if (p->events_sock >= 0) close(p->events_sock);
     free(p->dacp_id); free(p->active_remote); free(p->iface); free(p->publish_ip);
-    free(p->client_name);
+    free(p->client_name); free(p->client_app_id);
     free(p->secret); free(p->password); free(p->et); free(p->md); free(p->am);
     free(p->auth_credentials);
     free(p->info_txt);
@@ -3617,6 +3619,13 @@ void ap2cl_set_client_name(struct ap2cl_s *p, const char *name)
     if (!p || !name) return;
     free(p->client_name);
     p->client_name = strdup(name);
+}
+
+void ap2cl_set_client_app_id(struct ap2cl_s *p, const char *app_id)
+{
+    if (!p || !app_id) return;
+    free(p->client_app_id);
+    p->client_app_id = strdup(app_id);
 }
 
 /* Effective splice queue depth: the compiled default unless the caller
@@ -5468,6 +5477,7 @@ static void ap2_mrp_ready(struct ap2cl_s *p)
     ap2_mrp_set_controls(p->mrp, p->mrp_controls);
     ap2_mrp_set_shuffle(p->mrp, p->mrp_shuffle);
     ap2_mrp_set_repeat(p->mrp, p->mrp_repeat);
+    ap2_mrp_set_client_app_id(p->mrp, p->client_app_id);
     if (!ap2_mrp_attach_events(p->mrp, p->events_sock)) {
         LOG_WARN("[MRP] event-channel attach failed; MediaRemote disabled");
         ap2_mrp_destroy(p->mrp);

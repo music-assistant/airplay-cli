@@ -42,6 +42,11 @@ void ap2_mrp_set_controls(struct ap2_mrp_ctx *m, ap2_remote_controls_t controls)
 void ap2_mrp_set_shuffle(struct ap2_mrp_ctx *m, bool enabled);
 void ap2_mrp_set_repeat(struct ap2_mrp_ctx *m, ap2_remote_repeat_t mode);
 
+/* Set the bundle ID the now-playing client names: the sending app's iOS app,
+ * which an iPhone opens from its Control Center widget for the receiver.
+ * NULL or empty names none (the default). Takes effect on the next build. */
+void ap2_mrp_set_client_app_id(struct ap2_mrp_ctx *m, const char *app_id);
+
 typedef enum {
     AP2_MRP_PLAYBACK_PLAYING = 1,
     AP2_MRP_PLAYBACK_PAUSED = 2,

@@ -220,6 +220,7 @@ cliairplay [options] --cmdpipe <path> <host_ip>
 | `--cmdpipe <path>` | Required named pipe for runtime commands and metadata (see below). Audio is not carried here — it is the process stdin. |
 | `--udn <name>` | UDN / instance name used for mDNS. |
 | `--client-name <name>` | Name of the sending app (default: `AirPlay`). Receivers show it next to their PIN during `--pair-setup` and as the now-playing title until the first metadata arrives. At most 64 bytes, no control characters. |
+| `--client-app-id <id>` | Bundle ID of the sending app's iOS app (default: none). An iPhone opens that app when its Control Center widget for the receiver is tapped. ASCII letters, digits, `.` and `-`, at most 255 characters. |
 | `--debug <0-9>` | Log verbosity (default: 3). |
 
 ### RAOP
