@@ -4161,7 +4161,6 @@ typedef struct {
     uint64_t rtp[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t rate[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t anchor_ms[ANCHOR_PEER_MAX_REQUESTS];
-    uint64_t received_ms[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t flush_until_seq;   /* from the last FLUSHBUFFERED */
 } anchor_peer_t;
 
@@ -4201,7 +4200,6 @@ static void *run_anchor_peer(void *arg)
             if (n <= 0) return NULL;
             fill += (size_t)n;
         }
-        peer->received_ms[request] = test_now_unix_ms();
         if (flush) {
             if (!ap2_bplist_find_uint((uint8_t *)body, (size_t)body_len,
                                       "flushUntilSeq", &peer->flush_until_seq))
@@ -4310,16 +4308,19 @@ static void test_buffered_anchor_retry_lead(void)
     ap2cl_test_set_use_buffered(client, true);
     ap2cl_test_attach_rtsp_socket(client, sockets[0]);
 
-    uint64_t start_ms = test_now_unix_ms() + 400;
+    uint64_t before = test_now_unix_ms();
+    uint64_t start_ms = before + 400;
     uint64_t at = 0;
     assert(ap2cl_start(client, start_ms, &at) == AP2_COMMIT_OK);
+    uint64_t after = test_now_unix_ms();
     assert(pthread_join(peer_thread, NULL) == 0);
     assert(peer.ok);
     int64_t first_error_ms = (int64_t)peer.anchor_ms[0] - (int64_t)start_ms;
     assert(first_error_ms >= -10 && first_error_ms <= 10);
-    int64_t retry_lead_ms =
-        (int64_t)peer.anchor_ms[1] - (int64_t)peer.received_ms[1];
-    assert(retry_lead_ms >= 700 && retry_lead_ms <= 760);
+    /* The retry samples the clock a retry interval (500 ms) after the call
+     * began at the earliest and before it returned at the latest. */
+    assert(peer.anchor_ms[1] >= before + 500 + 750 - 1);
+    assert(peer.anchor_ms[1] <= after + 750);
     int64_t ack_error_ms = (int64_t)at - (int64_t)peer.anchor_ms[1];
     assert(ack_error_ms >= -10 && ack_error_ms <= 10);
 
