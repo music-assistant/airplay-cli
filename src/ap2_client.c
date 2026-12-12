@@ -359,6 +359,7 @@ struct ap2cl_s {
     uint64_t clock_verify_next_poll_ntp;
     bool clock_verify_have_exchange;
     struct ap2_ptp_exchange clock_verify_exchange;
+    uint64_t clock_verify_exchange_unix_ms; /* when the snapshot was taken */
     uint64_t clock_connected_unix_ms; /* session connect instant, which the
                                          receiver's probe window is measured
                                          from (0 until the session is up) */
@@ -2609,7 +2610,7 @@ static bool ap2_native_connect(struct ap2cl_s *p)
     p->rtsp_established = true;
     p->state = AP2_CONNECTED;
     /* Readiness is measurable from here: a cold receiver starts probing our
-     * clock about a second after connect, on its own schedule and with no
+     * clock shortly after connect, on its own schedule and with no
      * anchor announced (measured on a Samsung Music Frame, 187 probes over
      * 24 s with no START ever sent). Keep the shared-daemon snapshot fresh
      * from now on so ap2cl_clock_readiness can report it without blocking,
@@ -3870,6 +3871,23 @@ static bool ap2_clock_query(struct ap2cl_s *p, struct ap2_ptp_exchange *ex)
     return ap2_ptp_peer_exchange(p->ptp, p->device.address, ex);
 }
 
+/* The poller's probe-streak snapshot with its ages carried forward to now_ms,
+ * so it reads like a query made at that instant. False when there is none, or
+ * when it has aged past the streak gap, as the daemon would then report.
+ * Caller holds clock_verify_lock. */
+static bool ap2_clock_snapshot(const struct ap2cl_s *p, uint64_t now_ms,
+                               struct ap2_ptp_exchange *ex)
+{
+    if (!p->clock_verify_have_exchange) return false;
+    *ex = p->clock_verify_exchange;
+    uint64_t taken_ms = p->clock_verify_exchange_unix_ms;
+    uint64_t age_ms = now_ms > taken_ms ? now_ms - taken_ms : 0;
+    ex->first_ms += age_ms;
+    ex->last_ms += age_ms;
+    if (ex->count >= 3) ex->third_ms += age_ms;
+    return ex->last_ms <= AP2_PTP_EXCHANGE_GAP_MS;
+}
+
 /* The connect-counted streak of a receiver that never probes (see
  * ap2_clock_unprobed); false before connect. Takes clock_verify_lock. */
 static bool ap2_clock_unprobed_streak(struct ap2cl_s *p,
@@ -3887,8 +3905,8 @@ static bool ap2_clock_unprobed_streak(struct ap2cl_s *p,
 
 /* Raise a commit's feasibility floor to the receiver's clock readiness. With
  * no live streak the clock is cold: the floor is left alone (a receiver that
- * has just connected takes about a second to start probing, so an early
- * commit has nothing to measure yet) and *clock_cold tells the commit to arm
+ * has just connected does not probe yet, so an early commit has nothing to
+ * measure) and *clock_cold tells the commit to arm
  * the post-commit verification instead. Callers that can wait should instead
  * follow ap2cl_clock_readiness from connect and commit once it reports ready. */
 static uint64_t ap2_clock_floor(struct ap2cl_s *p, uint64_t floor_ntp,
@@ -3948,6 +3966,7 @@ static void *ap2_clock_verify_poller(void *arg)
         p->clock_verify_have_exchange = have;
         if (have) {
             p->clock_verify_exchange = ex;
+            p->clock_verify_exchange_unix_ms = now_ms;
             /* The stall window is measured from here because this loop is the
              * only thing that follows the receiver for a whole session:
              * readiness reporting goes terminal at the first ready and stops
@@ -4692,17 +4711,13 @@ ap2_clock_verify_result_t ap2cl_clock_verify_poll(struct ap2cl_s *p,
     bool sent = p->audio_packets_sent != p->clock_verify_packets_at_arm;
 
     /* Probe-streak snapshot: the poller keeps it fresh in shared-daemon
-     * mode (ages go stale by at most one poll round, which only pushes the
-     * computed readiness later — the safe direction); the in-process engine
-     * is queried directly (its own lock only, never the network). */
+     * mode; the in-process engine is queried directly (its own lock only,
+     * never the network). */
     struct ap2_ptp_exchange ex;
-    bool have = false;
-    if (p->clock_verify_have_exchange) {
-        have = true;
-        ex = p->clock_verify_exchange;
-    } else if (!p->clock_verify_thread_started &&
-               !ap2_ptp_shared_active(p->ptp) &&
-               now_ntp >= p->clock_verify_next_poll_ntp) {
+    bool have = ap2_clock_snapshot(p, now_ms, &ex);
+    if (!have && !p->clock_verify_thread_started &&
+        !ap2_ptp_shared_active(p->ptp) &&
+        now_ntp >= p->clock_verify_next_poll_ntp) {
         p->clock_verify_next_poll_ntp =
             now_ntp + MS2NTP(AP2_CLOCK_VERIFY_POLL_MS);
         have = ap2_clock_query(p, &ex);
@@ -4868,12 +4883,10 @@ void ap2cl_clock_readiness(struct ap2cl_s *p, ap2_clock_readiness_t *out)
     if (p->state == AP2_DOWN) return;
 
     struct ap2_ptp_exchange ex;
-    bool have = false;
     pthread_mutex_lock(&p->clock_verify_lock);
-    if (p->clock_verify_have_exchange) {
-        have = true;
-        ex = p->clock_verify_exchange;
-    }
+    /* Read under the lock, so the poller cannot publish a newer snapshot. */
+    uint64_t now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
+    bool have = ap2_clock_snapshot(p, now_ms, &ex);
     /* The stall window runs from the last streak actually seen, and only from
      * connect while none ever has been: a snapshot goes empty on a single lost
      * Q round-trip as readily as on a receiver that stopped answering, so
@@ -4887,15 +4900,18 @@ void ap2cl_clock_readiness(struct ap2cl_s *p, ap2_clock_readiness_t *out)
             ? p->clock_last_streak_unix_ms : p->clock_connected_unix_ms;
     pthread_mutex_unlock(&p->clock_verify_lock);
     /* The in-process engine answers from its own lock, so the audio loop may
-     * ask it directly; shared-daemon mode must take the poller's snapshot,
-     * whose staleness only ever pushes readiness later — the safe direction.
-     * A receiver that never probes has no streak to snapshot either way. */
-    if (ap2_clock_unprobed(p))
+     * ask it directly; shared-daemon mode must take the poller's snapshot.
+     * A receiver that never probes has no streak to snapshot either way.
+     * A live reading measures its ages after now_ms, so now_ms is read again
+     * behind it. */
+    if (ap2_clock_unprobed(p)) {
         have = ap2_clock_unprobed_streak(p, &ex);
-    else if (!have && !ap2_ptp_shared_active(p->ptp))
+        now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
+    } else if (!have && !ap2_ptp_shared_active(p->ptp)) {
         have = ap2_clock_query(p, &ex);
+        now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
+    }
 
-    uint64_t now_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
     if (!have) {
         /* Nothing to measure this long after the receiver was last heard from
          * means it is not slaved to our clock: it can seat no render position
@@ -6471,8 +6487,8 @@ bool ap2cl_test_mrp_session_eligible(bool encrypted, bool stored_credentials,
     return ap2_mrp_session_eligible(encrypted, stored_credentials, apple_model);
 }
 
-/* Plant a probe-streak snapshot where the shared-daemon poller would put
- * one, so the verification poll consumes it on its next call. */
+/* Plant a probe-streak snapshot, taken now, where the shared-daemon poller
+ * would put one, so the verification poll consumes it on its next call. */
 void ap2cl_test_inject_clock_exchange(struct ap2cl_s *p, uint32_t count,
                                       uint64_t first_ms, uint64_t third_ms)
 {
@@ -6482,6 +6498,15 @@ void ap2cl_test_inject_clock_exchange(struct ap2cl_s *p, uint32_t count,
     p->clock_verify_exchange.first_ms = first_ms;
     p->clock_verify_exchange.last_ms = 0;
     p->clock_verify_exchange.third_ms = third_ms;
+    p->clock_verify_exchange_unix_ms = ap2_ntp_to_unix_ms(raopcl_get_ntp(NULL));
+    pthread_mutex_unlock(&p->clock_verify_lock);
+}
+
+/* Date the planted snapshot back by `ms`, as if the poller had fallen behind. */
+void ap2cl_test_age_clock_exchange(struct ap2cl_s *p, uint64_t ms)
+{
+    pthread_mutex_lock(&p->clock_verify_lock);
+    p->clock_verify_exchange_unix_ms -= ms;
     pthread_mutex_unlock(&p->clock_verify_lock);
 }
 

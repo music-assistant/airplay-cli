@@ -371,7 +371,7 @@ bool ap2cl_uses_ptp(struct ap2cl_s *p);
 /*
  * Sample the receiver's clock readiness, so a caller can pick a join anchor it
  * can actually meet instead of guessing a headroom. A receiver begins probing
- * our clock about a second after it connects, on its own schedule and without
+ * our clock shortly after it connects, on its own schedule and without
  * an anchor having been announced; readiness follows from the probe streak
  * (see ap2_clock_ready_from). A PTP session with nothing to measure for
  * AP2_CLOCK_STALL_MS — counted from the last streak this call saw, or from

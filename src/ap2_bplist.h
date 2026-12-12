@@ -107,6 +107,9 @@ int ap2_bplist_find_number(const uint8_t *data, size_t len, const char *key,
 int ap2_bplist_get_root_string(const uint8_t *data, size_t len, const char *key,
                                char *out, size_t out_size);
 
+/* Returns 1 when the root dictionary holds the key (any value type), else 0. */
+int ap2_bplist_has_root_key(const uint8_t *data, size_t len, const char *key);
+
 #ifdef __cplusplus
 }
 #endif

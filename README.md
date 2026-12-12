@@ -40,7 +40,10 @@ Protocol and architecture detail lives in `DESIGN.md`; open work in `TODO.md`.
   stop button is reported as `[EVENT] remote command=stop`, its shuffle and
   repeat buttons as `[EVENT] remote command=shuffle enabled=<0|1>` and
   `[EVENT] remote command=repeat mode=<off|one|all>` (a tap without a usable
-  mode is logged as a warning carrying the payload in hex).
+  mode is logged as a warning carrying the payload in hex). An Apple TV that
+  the session wakes from standby pauses it by itself as its TV switches on:
+  such a pause, one without a sender, is logged and not reported in the first
+  30 s; a later one (the TV switched off) is reported.
 - **PTP timing**: an in-process gPTP-dialect grandmaster engine, plus a
   shared-clock daemon mode (`--ptp-daemon`/`--ptp-shared`) for multi-room.
 - **Route auto-selection** (`--protocol auto`): the binary picks RAOP vs
@@ -88,7 +91,7 @@ and the `[STATUS] started` ack always reports the true scheduled instant.
 
 **Late joins: wait for the receiver's clock instead of guessing a headroom.**
 A receiver that has just connected cannot seat an anchor yet — it begins
-probing our PTP clock about a second after connect, on its own schedule, and
+probing our PTP clock shortly after connect, on its own schedule, and
 its servo needs roughly 2.3 s more. That is a property of the device, so any
 fixed join headroom is either too short or needlessly slow. The binary reports
 what it measures, from connect:

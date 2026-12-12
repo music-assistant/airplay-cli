@@ -112,6 +112,10 @@ uint64_t ap2_ptp_master_now_ns(struct ap2_ptp_ctx *ctx);
  * means the clock is cold: no probe ever seen, or the most recent one is
  * older than the streak gap.
  */
+/* Probe silence that ends a streak: a receiver mid-session probes at least
+ * ~1 Hz, so this much silence means its PTP client stopped. */
+#define AP2_PTP_EXCHANGE_GAP_MS 3000
+
 struct ap2_ptp_exchange {
     uint32_t count;      /* probes in the current uninterrupted streak */
     uint64_t first_ms;   /* age of the streak's first probe */
