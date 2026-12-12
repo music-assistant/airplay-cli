@@ -272,6 +272,22 @@ int main(void)
            AP2_COMMIT_OK);
     assert(at_ms >= flush_ms + 30000 + 200 + 2265 + 200);
 
+    /* A PLAY on a stream that was never paused changes nothing, so a flush
+     * after it still names the head of the far-out start before it. */
+    mock_now = unix_ms_to_ntp(flush_ms + 35000);
+    client.state = RAOP_FLUSHED;
+    const uint64_t far_ms = flush_ms + 35000 + 9000;
+    assert(raop_session_start_at(&client, far_ms, &at_ms) == AP2_COMMIT_OK);
+    assert(at_ms == far_ms);
+    client.state = RAOP_STREAMING;
+    int starts_before_play = start_calls;
+    assert(raop_session_resume(&client));
+    assert(start_calls == starts_before_play);
+    assert(raop_session_flush(&client));
+    assert(raop_session_start_at(&client, flush_ms + 35000 + 2416, &at_ms) ==
+           AP2_COMMIT_OK);
+    assert(at_ms >= far_ms + 15 + 200);
+
     /* A forgotten client keeps no line: a new client at the same address
      * starts at the minimum lead. */
     mock_now = unix_ms_to_ntp(flush_ms + 40000);

@@ -185,6 +185,9 @@ bool raop_session_resume(struct raopcl_s *client)
     if (!client) return false;
     raop_state_t state = raopcl_state(client);
     if (state != RAOP_FLUSHED && state != RAOP_STREAMING) return false;
+    /* Every pause flushes, so a stream that still streams is not paused:
+     * libraop would not re-anchor it, and the head it runs to stays. */
+    if (state == RAOP_STREAMING) return true;
 
     /* An un-pause keeps the minimum lead and is not held above the pause's
      * flush line: libraop re-sends the paused backlog, re-stamped from the new
