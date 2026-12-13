@@ -3662,8 +3662,9 @@ static void test_raopcl_restart_after_flush_on_the_line(void)
     command_peer_t *peer = calloc(1, sizeof(*peer));
     assert(peer);
     peer->fd = listen_loopback(&port);
-    /* ANNOUNCE, SETUP, RECORD, FLUSH (seek), FLUSH (pause), FLUSH, TEARDOWN */
-    peer->expected_requests = 7;
+    /* ANNOUNCE, SETUP, RECORD, FLUSH (seek), SET_PARAMETER, FLUSH (pause),
+     * FLUSH, TEARDOWN */
+    peer->expected_requests = 8;
     peer->setup_headers = setup_headers;
     pthread_t peer_thread;
     assert(pthread_create(&peer_thread, NULL, run_accepting_command_peer,
@@ -3689,11 +3690,14 @@ static void test_raopcl_restart_after_flush_on_the_line(void)
     uint64_t restart_ntp = raopcl_get_ntp(NULL);
     uint64_t start_ntp = restart_ntp + MS2NTP(500) - latency_ntp;
     assert(raopcl_start_at(raopcl, start_ntp));
-    bool held_with_sync = false;
+    bool held_with_sync = false, meta_sent = false;
     for (int waits = 0; !raopcl_accept_frames(raopcl); waits++) {
         assert(waits < 2000);
         struct pollfd pfd = {.fd = ctrl, .events = POLLIN};
         if (poll(&pfd, 1, 0) == 1) held_with_sync = true;
+        /* the server sends a START's metadata right after it */
+        if (held_with_sync && !meta_sent)
+            meta_sent = raopcl_set_daap(raopcl, 1, "minm", 's', "Title");
         usleep(1000);
     }
     uint64_t released_ntp = raopcl_get_ntp(NULL);
@@ -3717,9 +3721,10 @@ static void test_raopcl_restart_after_flush_on_the_line(void)
     assert(raopcl_destroy(raopcl));
     assert(pthread_join(peer_thread, NULL) == 0);
     assert(peer->ok);
-    assert(peer->request_count == 7);
+    assert(peer->request_count == 8);
     const command_peer_request_t *seek_flush = &peer->requests[3];
-    const command_peer_request_t *pause_flush = &peer->requests[4];
+    const command_peer_request_t *seek_meta = &peer->requests[4];
+    const command_peer_request_t *pause_flush = &peer->requests[5];
     assert(strcmp(seek_flush->method, "FLUSH") == 0 && seek_flush->has_rtptime);
     assert(strcmp(pause_flush->method, "FLUSH") == 0 && pause_flush->has_rtptime);
 
@@ -3736,6 +3741,11 @@ static void test_raopcl_restart_after_flush_on_the_line(void)
     int64_t off = (int64_t)NTP2TS(sync.ntp, 44100) -
                   (int64_t)NTP2TS(start_ntp, 44100);
     assert(off >= -1 && off <= 0);
+
+    /* Metadata sent while the audio is held is stamped on the moved timeline. */
+    assert(meta_sent);
+    assert(strcmp(seek_meta->method, "SET_PARAMETER") == 0 && seek_meta->has_rtptime);
+    assert(seek_meta->rtptime == seek_rtptime + 88200);
 
     assert(close(peer->fd) == 0);
     assert(close(audio) == 0);

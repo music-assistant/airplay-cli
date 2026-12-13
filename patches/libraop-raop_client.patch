@@ -2,9 +2,10 @@ Music Assistant changes to libraop's src/raop_client.c, against the pinned
 submodule commit. The build applies this to a copy of the file (see the
 Makefile).
 
-Metadata and artwork sent before the first frame are stamped on the
-stream's RTP timeline, with the head that frame will carry (the commanded
-start, or now), instead of 0. Receivers that hold metadata until playback
+Metadata and artwork sent before the first frame, or while a restart holds
+that frame back for its sync packet, are stamped on the stream's RTP
+timeline, with the head that frame will carry (the commanded start, or now),
+instead of 0 or the flushed stream's head. Receivers that hold metadata until playback
 reaches its rtptime (Bose) would otherwise miss it.
 
 The RTP threads are told to stop before they are joined. Joined while their
@@ -23,7 +24,7 @@ for the moved timeline goes out 50 ms before the first audio
 (philippe44/libraop#60).
 
 diff --git a/src/raop_client.c b/src/raop_client.c
-index 446fbee..1b033c8 100644
+index 446fbee..c59babb 100644
 --- a/src/raop_client.c
 +++ b/src/raop_client.c
 @@ -30,6 +30,8 @@
@@ -134,7 +135,7 @@ index 446fbee..1b033c8 100644
  
  	return rtspcl_set_parameter(p->rtspcl, a);
  }
-@@ -817,12 +851,23 @@ uint64_t raopcl_get_progress_ms(struct raopcl_s* p)
+@@ -817,12 +851,24 @@ uint64_t raopcl_get_progress_ms(struct raopcl_s* p)
  	return elapsed;
  }
  
@@ -143,8 +144,9 @@ index 446fbee..1b033c8 100644
 +{
 +	uint64_t head_ts = p->head_ts;
 +
-+	// head_ts is set by the first frame, so before it use the one that frame will carry
-+	if (!head_ts) head_ts = p->start_ts ? p->start_ts : NTP2TS(raopcl_get_ntp(NULL), p->sample_rate);
++	// head_ts is set by the first frame, so before it, or while a restart holds it back for its
++	// sync, use the one that frame will carry
++	if (!head_ts || p->sync_lead_ts) head_ts = p->start_ts ? p->start_ts : NTP2TS(raopcl_get_ntp(NULL), p->sample_rate);
 +
 +	return head_ts + p->ts_offset + p->latency_frames;
 +}
@@ -159,7 +161,7 @@ index 446fbee..1b033c8 100644
  }
  
  /*----------------------------------------------------------------------------*/
-@@ -834,7 +879,7 @@ bool raopcl_set_daap(struct raopcl_s *p, int count, ...)
+@@ -834,7 +880,7 @@ bool raopcl_set_daap(struct raopcl_s *p, int count, ...)
  
  	va_start(args, count);
  
@@ -168,7 +170,7 @@ index 446fbee..1b033c8 100644
  }
  
  /*----------------------------------------------------------------------------*/
-@@ -1087,6 +1132,9 @@ bool raopcl_connect(struct raopcl_s *p, struct in_addr peer, uint16_t destport,
+@@ -1087,6 +1133,9 @@ bool raopcl_connect(struct raopcl_s *p, struct in_addr peer, uint16_t destport,
  	pthread_mutex_lock(&p->mutex);
  	// as connect might take time, state might already have been set
  	if (p->state == RAOP_DOWN) p->state = RAOP_FLUSHED;
@@ -178,7 +180,7 @@ index 446fbee..1b033c8 100644
  	pthread_mutex_unlock(&p->mutex);
  
  	if (set_volume) {
-@@ -1100,6 +1148,8 @@ bool raopcl_connect(struct raopcl_s *p, struct in_addr peer, uint16_t destport,
+@@ -1100,6 +1149,8 @@ bool raopcl_connect(struct raopcl_s *p, struct in_addr peer, uint16_t destport,
   erexit:
  	if (sac) free(sac);
  	kd_free(kd);
@@ -187,7 +189,7 @@ index 446fbee..1b033c8 100644
  	_raopcl_disconnect(p, true);
  
  	return false;
-@@ -1118,10 +1168,10 @@ bool raopcl_flush(struct raopcl_s *p)
+@@ -1118,10 +1169,10 @@ bool raopcl_flush(struct raopcl_s *p)
  	p->state = RAOP_FLUSHING;
  	p->retransmit = 0;
  	seq_number = p->seq_number;
@@ -200,7 +202,7 @@ index 446fbee..1b033c8 100644
  
  	// everything BELOW these values should be FLUSHED ==> the +1 is mandatory
  	rc = rtspcl_flush(p->rtspcl, seq_number + 1, timestamp + 1);
-@@ -1147,7 +1197,7 @@ bool _raopcl_disconnect(struct raopcl_s *p, bool force)
+@@ -1147,7 +1198,7 @@ bool _raopcl_disconnect(struct raopcl_s *p, bool force)
  
  	_raopcl_terminate_rtp(p);
  
@@ -209,7 +211,7 @@ index 446fbee..1b033c8 100644
  	rc &= rtspcl_disconnect(p->rtspcl);
  	rc &= rtspcl_remove_all_exthds(p->rtspcl);
  
-@@ -1174,7 +1224,7 @@ bool raopcl_repair(struct raopcl_s *p, bool set_volume)
+@@ -1174,7 +1225,7 @@ bool raopcl_repair(struct raopcl_s *p, bool set_volume)
  	_raopcl_terminate_rtp(p);
  
  	// not thread safe, but does not matter really, all we want is "some" flush
@@ -218,7 +220,7 @@ index 446fbee..1b033c8 100644
  	rc &= rtspcl_disconnect(p->rtspcl);
  	rc &= rtspcl_remove_all_exthds(p->rtspcl);
  
-@@ -1218,6 +1268,8 @@ bool raopcl_sanitize(struct raopcl_s *p)
+@@ -1218,6 +1269,8 @@ bool raopcl_sanitize(struct raopcl_s *p)
  
  	p->state = RAOP_DOWN;
  	p->head_ts = p->pause_ts = p->start_ts = p->first_ts = 0;
@@ -227,7 +229,7 @@ index 446fbee..1b033c8 100644
  	p->first_pkt = false;
  	p->flushing = true;
  
-@@ -1228,29 +1280,36 @@ bool raopcl_sanitize(struct raopcl_s *p)
+@@ -1228,29 +1281,36 @@ bool raopcl_sanitize(struct raopcl_s *p)
  
  /*----------------------------------------------------------------------------*/
  void _raopcl_send_sync(struct raopcl_s *raopcld, bool first)
@@ -272,7 +274,7 @@ index 446fbee..1b033c8 100644
  	now = TS2NTP(timestamp, raopcld->sample_rate);
  
  	// set the NTP time in network order
-@@ -1258,14 +1317,12 @@ void _raopcl_send_sync(struct raopcl_s *raopcld, bool first)
+@@ -1258,14 +1318,12 @@ void _raopcl_send_sync(struct raopcl_s *raopcld, bool first)
  	rsp.curr_time.fraction = htonl(now);
  
  	// The DAC time is synchronized with gettime_ms(), minus the latency.
