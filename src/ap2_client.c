@@ -119,6 +119,10 @@ extern log_level *loglevel;
  * server waits 7 s for the start's [STATUS] started (AIRPLAY_START_ACK_TIMEOUT_MS)
  * and needs the rest for the ack itself. */
 #define AP2_ANCHOR_WINDOW_MS         6000
+/* The pause between anchor tries, and the least of the window a try needs to
+ * be worth sending (a strict receiver's 400 is one round trip). */
+#define AP2_ANCHOR_RETRY_PAUSE_MS    500
+#define AP2_ANCHOR_MIN_TRY_MS        100
 /* Receiver clock readiness, measured from its PTP probe streak (Delay_Req/
  * Pdelay_Req RX tracked per peer by the timing engine or the shared daemon).
  * A third-party receiver seats its render position once, with whatever
@@ -3003,19 +3007,28 @@ static bool ap2_buffered_anchor_start(struct ap2cl_s *p, uint64_t *ntp_start,
     bool anchored_ok = false;
     uint64_t anchor_ns = 0;
     uint32_t rtp = 0;
-    uint64_t window_end_ntp = raopcl_get_ntp(NULL) + MS2NTP(AP2_ANCHOR_WINDOW_MS);
+    /* The window is elapsed time, so it runs on the monotonic clock; the NTP
+     * clock (wall time unless offset) only schedules the playback. */
+    uint64_t window_end_ms = ap2_io_monotonic_ms() + AP2_ANCHOR_WINDOW_MS;
     for (int try = 0; try < 12 && !anchored_ok; try++) {
         /* A dead channel answers nothing any more: stop instead of spending
          * the rest of the retry window on requests that cannot go out. */
         if (atomic_load(&p->rtsp_dead)) break;
-        if (try) usleep(500000);
-        uint64_t now_ntp = raopcl_get_ntp(NULL);
-        if (now_ntp >= window_end_ntp) break;
+        if (try) {
+            /* Pause only when a try still fits in the window after it. */
+            if (ap2_io_monotonic_ms() + AP2_ANCHOR_RETRY_PAUSE_MS +
+                    AP2_ANCHOR_MIN_TRY_MS > window_end_ms)
+                break;
+            usleep(AP2_ANCHOR_RETRY_PAUSE_MS * 1000);
+        }
         /* A receiver that holds its answer gets what is left of the window. */
-        uint64_t left_ms = NTP2MS(window_end_ntp - now_ntp);
+        uint64_t mono_ms = ap2_io_monotonic_ms();
+        uint64_t left_ms = mono_ms < window_end_ms ? window_end_ms - mono_ms : 0;
+        if (left_ms < AP2_ANCHOR_MIN_TRY_MS) break;
         p->anchor_timeout_ms = left_ms < AP2_RTSP_ANCHOR_TIMEOUT_MS
-                                   ? (int)(left_ms ? left_ms : 1)
+                                   ? (int)left_ms
                                    : AP2_RTSP_ANCHOR_TIMEOUT_MS;
+        uint64_t now_ntp = raopcl_get_ntp(NULL);
         uint64_t floor_ntp = now_ntp + MS2NTP(AP2_ANCHOR_RETRY_LEAD_MS);
         if (try && *ntp_start < floor_ntp) {
             if (held_rtp) {
