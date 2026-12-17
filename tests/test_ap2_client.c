@@ -4324,6 +4324,7 @@ typedef struct {
     int hold_ms;        /* hold each 400 this long, as a receiver whose clock
                          * is still locking does */
     int hold_ms_at[ANCHOR_PEER_MAX_REQUESTS];   /* per request, over hold_ms */
+    int served;         /* requests read in full */
     bool ok;
     uint64_t rtp[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t rate[ANCHOR_PEER_MAX_REQUESTS];
@@ -4390,6 +4391,7 @@ static void *run_anchor_peer(void *arg)
             peer->anchor_ms[request] =
                 secs * 1000ULL + (((frac >> 32) * 1000ULL) >> 32);
         }
+        peer->served = request + 1;
         bool refused = peer->refuse_every || request == peer->refuse;
         int hold_ms = peer->hold_ms_at[request] ? peer->hold_ms_at[request]
                                                 : peer->hold_ms;
@@ -4399,7 +4401,15 @@ static void *run_anchor_peer(void *arg)
             response, sizeof(response),
             "RTSP/1.0 %s\r\nCSeq: %d\r\nContent-Length: 0\r\n\r\n",
             refused ? "400 Bad Request" : "200 OK", cseq);
-        if (write(peer->fd, response, (size_t)response_len) != response_len)
+        /* an answer held past the client's timeout meets a shut-down channel:
+         * that has to fail the write, not kill the test with SIGPIPE */
+#ifdef MSG_NOSIGNAL
+        ssize_t sent = send(peer->fd, response, (size_t)response_len,
+                            MSG_NOSIGNAL);
+#else
+        ssize_t sent = write(peer->fd, response, (size_t)response_len);
+#endif
+        if (sent != response_len)
             return NULL;
     }
     peer->ok = true;
@@ -4607,7 +4617,9 @@ static void test_buffered_anchor_try_gets_what_is_left(void)
     /* the window ends at 6 s; the held answer would have come at ~7 s */
     assert(took >= 5800 && took <= 6400);
     assert(pthread_join(peer_thread, NULL) == 0);
-    assert(peer.ok);
+    /* both tries went out; the late answer may find the channel shut down
+     * already (Linux refuses that write), so it need not go through */
+    assert(peer.served == 2);
 
     ap2cl_test_detach_rtsp_socket(client);
     assert(close(sockets[0]) == 0);
