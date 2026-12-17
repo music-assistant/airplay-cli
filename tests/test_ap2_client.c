@@ -4320,6 +4320,9 @@ typedef struct {
     int fd;
     int requests;       /* SETRATEANCHORTIME/FLUSHBUFFERED requests to serve */
     int refuse;         /* index of the one request answered 400, or -1 */
+    bool refuse_every;  /* answer every request 400 */
+    int hold_ms;        /* hold each 400 this long, as a receiver whose clock
+                         * is still locking does */
     bool ok;
     uint64_t rtp[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t rate[ANCHOR_PEER_MAX_REQUESTS];
@@ -4386,11 +4389,13 @@ static void *run_anchor_peer(void *arg)
             peer->anchor_ms[request] =
                 secs * 1000ULL + (((frac >> 32) * 1000ULL) >> 32);
         }
+        bool refused = peer->refuse_every || request == peer->refuse;
+        if (refused && peer->hold_ms) usleep((useconds_t)peer->hold_ms * 1000);
         char response[96];
         int response_len = snprintf(
             response, sizeof(response),
             "RTSP/1.0 %s\r\nCSeq: %d\r\nContent-Length: 0\r\n\r\n",
-            request == peer->refuse ? "400 Bad Request" : "200 OK", cseq);
+            refused ? "400 Bad Request" : "200 OK", cseq);
         if (write(peer->fd, response, (size_t)response_len) != response_len)
             return NULL;
     }
@@ -4492,6 +4497,89 @@ static void test_buffered_anchor_retry_lead(void)
     assert(close(sockets[1]) == 0);
     assert(ap2cl_destroy(client));
     puts("ap2_client buffered anchor retry lead tests passed");
+}
+
+static struct ap2cl_s *anchor_test_client(int fd)
+{
+    ap2_device_info_t device = {
+        .name = "buffered anchor hold test",
+        .address = "127.0.0.1",
+        .port = 7000,
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_set_use_buffered(client, true);
+    ap2cl_test_attach_rtsp_socket(client, fd);
+    return client;
+}
+
+/* A receiver that holds its anchor answer until its clock has locked, and
+ * then refuses it after more than the 2 s control budget (an Edifier MS50A),
+ * still gets its retry: the start succeeds on the next try. */
+static void test_buffered_anchor_held_answer(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    anchor_peer_t peer = {
+        .fd = sockets[1], .requests = 2, .refuse = 0, .hold_ms = 2100};
+    pthread_t peer_thread;
+    assert(pthread_create(
+               &peer_thread, NULL, run_anchor_peer, &peer) == 0);
+    struct ap2cl_s *client = anchor_test_client(sockets[0]);
+
+    uint64_t at = 0;
+    assert(ap2cl_start(client, 0, &at) == AP2_COMMIT_OK);
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.ok);
+    int64_t ack_error_ms = (int64_t)at - (int64_t)peer.anchor_ms[1];
+    assert(ack_error_ms >= -10 && ack_error_ms <= 10);
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    puts("ap2_client buffered anchor held answer tests passed");
+}
+
+/* Tries whose answers are held stop within the anchor window: two 400s held
+ * 2.5 s each leave no room for a third try, so the start fails well before
+ * the server's 7 s start wait instead of retrying on. */
+static void test_buffered_anchor_window_bounds_retries(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    anchor_peer_t peer = {
+        .fd = sockets[1], .requests = 2, .refuse = -1, .refuse_every = true,
+        .hold_ms = 2500};
+    pthread_t peer_thread;
+    assert(pthread_create(
+               &peer_thread, NULL, run_anchor_peer, &peer) == 0);
+    struct ap2cl_s *client = anchor_test_client(sockets[0]);
+
+    uint64_t began = test_monotonic_ms();
+    uint64_t at = 0;
+    assert(ap2cl_start(client, 0, &at) == AP2_COMMIT_FAILED);
+    uint64_t took = test_monotonic_ms() - began;
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.ok);
+    assert(took >= 5000 && took <= 6100);
+    /* no third try went out */
+    uint8_t byte;
+    assert(recv(sockets[1], &byte, 1, MSG_DONTWAIT) < 0 &&
+           (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    puts("ap2_client buffered anchor window tests passed");
 }
 
 /* A buffered resume whose anchor is accepted late still anchors the frame the
@@ -5313,6 +5401,8 @@ int main(int argc, char **argv)
     test_splice_depth_bounds();
     test_clock_verified_anchor();
     test_buffered_anchor_retry_acks_scheduled_instant();
+    test_buffered_anchor_held_answer();
+    test_buffered_anchor_window_bounds_retries();
     test_buffered_anchor_retry_lead();
     test_buffered_resume_anchor_retry_keeps_held_frame();
     test_buffered_flush_names_wire_sequence();
