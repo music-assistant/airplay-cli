@@ -4323,6 +4323,7 @@ typedef struct {
     bool refuse_every;  /* answer every request 400 */
     int hold_ms;        /* hold each 400 this long, as a receiver whose clock
                          * is still locking does */
+    int hold_ms_at[ANCHOR_PEER_MAX_REQUESTS];   /* per request, over hold_ms */
     bool ok;
     uint64_t rtp[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t rate[ANCHOR_PEER_MAX_REQUESTS];
@@ -4390,7 +4391,9 @@ static void *run_anchor_peer(void *arg)
                 secs * 1000ULL + (((frac >> 32) * 1000ULL) >> 32);
         }
         bool refused = peer->refuse_every || request == peer->refuse;
-        if (refused && peer->hold_ms) usleep((useconds_t)peer->hold_ms * 1000);
+        int hold_ms = peer->hold_ms_at[request] ? peer->hold_ms_at[request]
+                                                : peer->hold_ms;
+        if (refused && hold_ms) usleep((useconds_t)hold_ms * 1000);
         char response[96];
         int response_len = snprintf(
             response, sizeof(response),
@@ -4580,6 +4583,37 @@ static void test_buffered_anchor_window_bounds_retries(void)
     assert(close(sockets[1]) == 0);
     assert(ap2cl_destroy(client));
     puts("ap2_client buffered anchor window tests passed");
+}
+
+/* A try waits for its answer only as long as the anchor window has left: a
+ * second try sent ~3.5 s in, whose answer is held 3.5 s, gives up when the
+ * window ends at 6 s instead of waiting its full per-try timeout. */
+static void test_buffered_anchor_try_gets_what_is_left(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    anchor_peer_t peer = {
+        .fd = sockets[1], .requests = 2, .refuse = -1, .refuse_every = true,
+        .hold_ms_at = {3000, 3500}};
+    pthread_t peer_thread;
+    assert(pthread_create(
+               &peer_thread, NULL, run_anchor_peer, &peer) == 0);
+    struct ap2cl_s *client = anchor_test_client(sockets[0]);
+
+    uint64_t began = test_monotonic_ms();
+    uint64_t at = 0;
+    assert(ap2cl_start(client, 0, &at) == AP2_COMMIT_FAILED);
+    uint64_t took = test_monotonic_ms() - began;
+    /* the window ends at 6 s; the held answer would have come at ~7 s */
+    assert(took >= 5800 && took <= 6400);
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.ok);
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    puts("ap2_client buffered anchor remaining window tests passed");
 }
 
 /* A buffered resume whose anchor is accepted late still anchors the frame the
@@ -5403,6 +5437,7 @@ int main(int argc, char **argv)
     test_buffered_anchor_retry_acks_scheduled_instant();
     test_buffered_anchor_held_answer();
     test_buffered_anchor_window_bounds_retries();
+    test_buffered_anchor_try_gets_what_is_left();
     test_buffered_anchor_retry_lead();
     test_buffered_resume_anchor_retry_keeps_held_frame();
     test_buffered_flush_names_wire_sequence();
