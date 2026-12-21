@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <poll.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <inttypes.h>
@@ -481,8 +482,11 @@ struct ap2cl_s {
 
     /* PTP timing selection */
     bool use_ptp;      /* resolved: PTP grandmaster timing active this session */
-    atomic_bool ptp_quiet; /* our PTP traffic to the receiver has stopped (see
-                              AP2_PTP_QUIET_MS) */
+    /* Held for the whole quiet (see AP2_PTP_QUIET_MS), so a second end path
+     * waits until it is over. Its holder never takes rtsp_lock: an end path
+     * can come in holding that one. */
+    pthread_mutex_t ptp_quiet_lock;
+    bool ptp_quiet;    /* the quiet is over; guarded by ptp_quiet_lock */
     bool ptp_forced;   /* ap2cl_set_ptp() was called (overrides auto-detect) */
     bool ptp_enabled;  /* value passed to ap2cl_set_ptp() */
     bool ptp_shared;   /* prefer a shared PTP daemon clock (multi-room) if present */
@@ -728,12 +732,19 @@ static bool ap2_rtsp_write_request(struct ap2cl_s *p, const char *method,
  * goes out. The engine keeps answering the receiver's Delay_Req meanwhile. */
 static void ap2_ptp_quiet(struct ap2cl_s *p)
 {
-    if (!p->use_ptp || atomic_exchange(&p->ptp_quiet, true)) return;
-    if (ap2_ptp_shared_active(p->ptp))
-        ap2_ptp_shared_unregister(p->ptp, p->device.address);
-    else
-        ap2_ptp_set_peers(p->ptp, NULL, 0);
-    usleep(AP2_PTP_QUIET_MS * 1000);
+    if (!p->use_ptp) return;
+    pthread_mutex_lock(&p->ptp_quiet_lock);
+    if (!p->ptp_quiet) {
+        if (ap2_ptp_shared_active(p->ptp))
+            ap2_ptp_shared_unregister(p->ptp, p->device.address);
+        else
+            ap2_ptp_set_peers(p->ptp, NULL, 0);
+        /* A signal does not cut the quiet short. */
+        struct timespec quiet = {.tv_nsec = AP2_PTP_QUIET_MS * 1000000L};
+        while (nanosleep(&quiet, &quiet) < 0 && errno == EINTR) {}
+        p->ptp_quiet = true;
+    }
+    pthread_mutex_unlock(&p->ptp_quiet_lock);
 }
 
 /* Say goodbye on a control channel that is about to be abandoned.
@@ -3534,6 +3545,7 @@ struct ap2cl_s *ap2cl_create(
     pthread_mutex_init(&p->mrp_publish_lock, NULL);
     pthread_mutex_init(&p->rtx_lock, NULL);
     pthread_mutex_init(&p->clock_verify_lock, NULL);
+    pthread_mutex_init(&p->ptp_quiet_lock, NULL);
     atomic_init(&p->clock_verify_thread_stop, true);
     atomic_init(&p->rtx_stop, true);
     atomic_init(&p->rtx_requested, 0);
@@ -3541,7 +3553,6 @@ struct ap2cl_s *ap2cl_create(
     atomic_init(&p->rtx_expired, 0);
     atomic_init(&p->rtsp_dead, false);
     atomic_init(&p->rtsp_peer_closed, false);
-    atomic_init(&p->ptp_quiet, false);
     atomic_init(&p->media_healthy, true);
     atomic_init(&p->feedback_failures, 0);
     atomic_init(&p->mrp_event_health, -1);
@@ -3646,6 +3657,7 @@ bool ap2cl_destroy(struct ap2cl_s *p)
     pthread_mutex_destroy(&p->mrp_publish_lock);
     pthread_mutex_destroy(&p->rtx_lock);
     pthread_mutex_destroy(&p->clock_verify_lock);
+    pthread_mutex_destroy(&p->ptp_quiet_lock);
     if (p->data_sock >= 0) close(p->data_sock);
     if (p->ctrl_sock >= 0) close(p->ctrl_sock);
     if (p->events_sock >= 0) close(p->events_sock);
