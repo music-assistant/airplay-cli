@@ -463,6 +463,7 @@ typedef struct {
     int hold_ms;              /* hold each answer back this long */
     bool overlapped;          /* a request arrived while an answer was held back */
     atomic_int requests;
+    uint64_t request_ms;      /* when the last request arrived */
     bool closed_after;        /* nothing followed but the close */
     atomic_bool finished;
 } script_peer_t;
@@ -474,6 +475,7 @@ static void *run_script_peer(void *arg)
         int cseq = 0;
         if (!read_rtsp_request_cseq(peer->fd, peer->methods[i], &cseq))
             return NULL;
+        peer->request_ms = test_monotonic_ms();
         peer->requests++;
         if (!peer->answer) continue;
         if (peer->hold_ms) {
@@ -756,6 +758,34 @@ static void test_native_teardown(void)
         assert(close(sockets[1]) == 0);
     }
     puts("ap2_client native teardown test passed");
+}
+
+/* A PTP session's TEARDOWN leaves only once our PTP traffic to the receiver
+ * has been stopped for the quiet time. */
+static void test_native_teardown_after_ptp_quiet(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    script_peer_t peer = {
+        .fd = sockets[1],
+        .methods = {"TEARDOWN rtsp://test/session "},
+        .answer = true,
+    };
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, run_script_peer, &peer) == 0);
+    struct ap2cl_s *client = create_native_test_client();
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+    ap2cl_test_attach_ptp(client);
+    ap2cl_test_set_use_ptp(client, true);
+
+    uint64_t started = test_monotonic_ms();
+    assert(ap2cl_teardown(client));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(peer.requests == 1);
+    assert(peer.request_ms - started >= 150);
+    assert(ap2cl_destroy(client));
+    assert(close(sockets[1]) == 0);
+    puts("ap2_client teardown after PTP quiet test passed");
 }
 
 typedef struct {
@@ -5438,6 +5468,7 @@ int main(int argc, char **argv)
     test_raop_rtsp_teardown_behind_exchange();
     test_raop_rtsp_peer_closed();
     test_native_teardown();
+    test_native_teardown_after_ptp_quiet();
     test_native_receiver_closed();
     test_apple_model_resolution();
     test_info_txt_fallback();
