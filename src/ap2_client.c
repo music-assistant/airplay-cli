@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <poll.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <inttypes.h>
@@ -93,8 +94,15 @@ extern log_level *loglevel;
  * session pops — so it stays well inside the queue the sender paces to
  * (AP2_SPLICE_PACING_MS, only ever raised per device). A frame this small
  * normally leaves in microseconds; the budget is what a receiver that has
- * stopped reading altogether costs, and nothing waits on the answer. */
+ * stopped reading altogether costs, and nothing waits on the answer. The PTP
+ * quiet time before the write (AP2_PTP_QUIET_MS) comes out of it. */
 #define AP2_RTSP_FAREWELL_TIMEOUT_MS 250
+/* How long our PTP traffic to a receiver has stopped before the session's end
+ * (a TEARDOWN, or closing its connections) reaches it. A Sonos receiver that
+ * gets the end while it still owes the Delay_Req for our last Sync, which it
+ * sends within about 10 ms, locks up its AirPlay service until a power
+ * cycle. */
+#define AP2_PTP_QUIET_MS             150
 #define AP2_FEEDBACK_INTERVAL_MS     2000
 /* A single missed keepalive beat must not kill an otherwise healthy session:
  * receivers ride out multi-second local network blackouts (wifi roams, DFS
@@ -474,6 +482,11 @@ struct ap2cl_s {
 
     /* PTP timing selection */
     bool use_ptp;      /* resolved: PTP grandmaster timing active this session */
+    /* Held for the whole quiet (see AP2_PTP_QUIET_MS), so a second end path
+     * waits until it is over. Its holder never takes rtsp_lock: an end path
+     * can come in holding that one. */
+    pthread_mutex_t ptp_quiet_lock;
+    bool ptp_quiet;    /* the quiet is over; guarded by ptp_quiet_lock */
     bool ptp_forced;   /* ap2cl_set_ptp() was called (overrides auto-detect) */
     bool ptp_enabled;  /* value passed to ap2cl_set_ptp() */
     bool ptp_shared;   /* prefer a shared PTP daemon clock (multi-room) if present */
@@ -714,6 +727,26 @@ static bool ap2_rtsp_write_request(struct ap2cl_s *p, const char *method,
     return sent;
 }
 
+/* Stop our PTP traffic to the receiver and wait out AP2_PTP_QUIET_MS, once
+ * per session. Every path that ends a PTP session calls this before the end
+ * goes out. The engine keeps answering the receiver's Delay_Req meanwhile. */
+static void ap2_ptp_quiet(struct ap2cl_s *p)
+{
+    if (!p->use_ptp) return;
+    pthread_mutex_lock(&p->ptp_quiet_lock);
+    if (!p->ptp_quiet) {
+        if (ap2_ptp_shared_active(p->ptp))
+            ap2_ptp_shared_unregister(p->ptp, p->device.address);
+        else
+            ap2_ptp_set_peers(p->ptp, NULL, 0);
+        /* A signal does not cut the quiet short. */
+        struct timespec quiet = {.tv_nsec = AP2_PTP_QUIET_MS * 1000000L};
+        while (nanosleep(&quiet, &quiet) < 0 && errno == EINTR) {}
+        p->ptp_quiet = true;
+    }
+    pthread_mutex_unlock(&p->ptp_quiet_lock);
+}
+
 /* Say goodbye on a control channel that is about to be abandoned.
  *
  * A receiver whose sender disappears keeps the session armed: it plays out what
@@ -732,6 +765,7 @@ static void ap2_rtsp_farewell_teardown(struct ap2cl_s *p)
 {
     if (!p->rtsp_established || p->sock_fd < 0 || !*p->session_url) return;
     uint64_t started_ms = ap2_io_monotonic_ms();
+    ap2_ptp_quiet(p);
     const char *phase = NULL;
     if (ap2_rtsp_write_request(p, "TEARDOWN", p->session_url, NULL, 0, NULL,
                                NULL, p->cseq++, started_ms,
@@ -785,6 +819,7 @@ static void ap2_mark_rtsp_dead(struct ap2cl_s *p, const char *method,
         if (request_intact && saved_errno == ETIMEDOUT &&
             strcmp(method, "TEARDOWN") != 0)
             ap2_rtsp_farewell_teardown(p);
+        ap2_ptp_quiet(p);
         shutdown(p->sock_fd, SHUT_RDWR);
     }
     errno = saved_errno;
@@ -3510,6 +3545,7 @@ struct ap2cl_s *ap2cl_create(
     pthread_mutex_init(&p->mrp_publish_lock, NULL);
     pthread_mutex_init(&p->rtx_lock, NULL);
     pthread_mutex_init(&p->clock_verify_lock, NULL);
+    pthread_mutex_init(&p->ptp_quiet_lock, NULL);
     atomic_init(&p->clock_verify_thread_stop, true);
     atomic_init(&p->rtx_stop, true);
     atomic_init(&p->rtx_requested, 0);
@@ -3621,6 +3657,7 @@ bool ap2cl_destroy(struct ap2cl_s *p)
     pthread_mutex_destroy(&p->mrp_publish_lock);
     pthread_mutex_destroy(&p->rtx_lock);
     pthread_mutex_destroy(&p->clock_verify_lock);
+    pthread_mutex_destroy(&p->ptp_quiet_lock);
     if (p->data_sock >= 0) close(p->data_sock);
     if (p->ctrl_sock >= 0) close(p->ctrl_sock);
     if (p->events_sock >= 0) close(p->events_sock);
@@ -3816,6 +3853,7 @@ bool ap2cl_disconnect(struct ap2cl_s *p)
         /* Publish the final stopped state before disconnecting MediaRemote,
          * while the encrypted RTSP session is still live. */
         ap2_mrp_publish_playback(p, AP2_MRP_PLAYBACK_STOPPED, true);
+        ap2_ptp_quiet(p);
         pthread_mutex_lock(&p->mrp_publish_lock);
         pthread_mutex_lock(&p->mrp_lock);
         struct ap2_mrp_ctx *mrp = p->mrp;
@@ -3863,6 +3901,7 @@ bool ap2cl_teardown(struct ap2cl_s *p)
     if (!p) return false;
     if (p->flow != FLOW_NATIVE_AP2) return raop_rtsp_teardown(p->raop_rtsp);
     if (p->sock_fd < 0) return false;
+    ap2_ptp_quiet(p);
     uint8_t *resp = NULL; int resp_len = 0;
     int status = ap2_rtsp_send(p, "TEARDOWN", p->session_url, NULL, 0, NULL,
                                &resp, &resp_len);

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -463,6 +464,7 @@ typedef struct {
     int hold_ms;              /* hold each answer back this long */
     bool overlapped;          /* a request arrived while an answer was held back */
     atomic_int requests;
+    uint64_t request_ms;      /* when the last request arrived */
     bool closed_after;        /* nothing followed but the close */
     atomic_bool finished;
 } script_peer_t;
@@ -474,6 +476,7 @@ static void *run_script_peer(void *arg)
         int cseq = 0;
         if (!read_rtsp_request_cseq(peer->fd, peer->methods[i], &cseq))
             return NULL;
+        peer->request_ms = test_monotonic_ms();
         peer->requests++;
         if (!peer->answer) continue;
         if (peer->hold_ms) {
@@ -756,6 +759,142 @@ static void test_native_teardown(void)
         assert(close(sockets[1]) == 0);
     }
     puts("ap2_client native teardown test passed");
+}
+
+/* The client under test calls these in place of the PTP calls of the same
+ * name (Makefile), so a test sees when a session stops its PTP traffic. */
+static bool ptp_fake_shared;      /* act as a stream on the shared daemon */
+static atomic_int ptp_stops;      /* unregisters and peer clears so far */
+static atomic_uint_fast64_t ptp_stop_ms; /* when the last one came */
+static char ptp_unregistered[64]; /* the receiver last unregistered */
+
+bool ap2cl_test_ptp_shared_active(struct ap2_ptp_ctx *ctx)
+{
+    return ptp_fake_shared || ap2_ptp_shared_active(ctx);
+}
+
+void ap2cl_test_ptp_shared_unregister(struct ap2_ptp_ctx *ctx, const char *ip)
+{
+    atomic_store(&ptp_stop_ms, test_monotonic_ms());
+    snprintf(ptp_unregistered, sizeof(ptp_unregistered), "%s", ip);
+    ptp_stops++;
+    if (!ptp_fake_shared) ap2_ptp_shared_unregister(ctx, ip);
+}
+
+void ap2cl_test_ptp_set_peers(struct ap2_ptp_ctx *ctx, const char *const *ips,
+                              int count)
+{
+    if (count == 0) {
+        atomic_store(&ptp_stop_ms, test_monotonic_ms());
+        ptp_stops++;
+    }
+    ap2_ptp_set_peers(ctx, ips, count);
+}
+
+static struct ap2cl_s *create_ptp_test_client(int rtsp_fd, bool shared)
+{
+    struct ap2cl_s *client = create_native_test_client();
+    ap2cl_test_attach_rtsp_socket(client, rtsp_fd);
+    ap2cl_test_attach_ptp(client);
+    ap2cl_test_set_use_ptp(client, true);
+    ptp_fake_shared = shared;
+    atomic_store(&ptp_stops, 0);
+    ptp_unregistered[0] = '\0';
+    return client;
+}
+
+static void ignore_signal(int sig)
+{
+    (void)sig;
+}
+
+/* Interrupt the thread given, early in its quiet time. */
+static void *signal_during_quiet(void *arg)
+{
+    usleep(50 * 1000);
+    pthread_kill(*(pthread_t *)arg, SIGUSR1);
+    return NULL;
+}
+
+/* A PTP session's TEARDOWN reaches the receiver only once our PTP traffic to
+ * it has been stopped for the quiet time, on the shared daemon and on the
+ * in-process engine and also when a signal arrives meanwhile, and the exit
+ * cleanup after it stops nothing again. */
+static void test_native_teardown_after_ptp_quiet(void)
+{
+    struct sigaction handler = {.sa_handler = ignore_signal};
+    struct sigaction previous;
+    assert(sigaction(SIGUSR1, &handler, &previous) == 0);
+    pthread_t self = pthread_self();
+    for (int shared = 0; shared < 2; shared++) {
+        int sockets[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+        script_peer_t peer = {
+            .fd = sockets[1],
+            .methods = {"TEARDOWN rtsp://test/session "},
+            .answer = true,
+        };
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, run_script_peer, &peer) == 0);
+        struct ap2cl_s *client = create_ptp_test_client(sockets[0], shared);
+        pthread_t interrupter;
+        assert(pthread_create(&interrupter, NULL, signal_during_quiet,
+                              &self) == 0);
+
+        assert(ap2cl_teardown(client));
+        assert(pthread_join(interrupter, NULL) == 0);
+        assert(pthread_join(thread, NULL) == 0);
+        assert(peer.requests == 1);
+        assert(atomic_load(&ptp_stops) == 1);
+        assert(!strcmp(ptp_unregistered, shared ? "127.0.0.1" : ""));
+        assert(peer.request_ms >= atomic_load(&ptp_stop_ms) + 150);
+        assert(ap2cl_destroy(client));
+        assert(atomic_load(&ptp_stops) == 1);
+        assert(close(sockets[1]) == 0);
+    }
+    ptp_fake_shared = false;
+    assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+    puts("ap2_client teardown after PTP quiet test passed");
+}
+
+static void *run_feedback(void *arg)
+{
+    return ap2cl_feedback(arg) ? arg : NULL;
+}
+
+/* An end path that comes in while another one is in its quiet time waits for
+ * it: the farewell TEARDOWN of a channel that dies during STOP's quiet time
+ * leaves only when that is over, and PTP is stopped once. */
+static void test_ptp_quiet_holds_a_second_end_path(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    script_peer_t peer = {
+        .fd = sockets[1],
+        .methods = {"POST /feedback ", "TEARDOWN rtsp://test/session "},
+    };
+    pthread_t peer_thread;
+    pthread_t feedback;
+    assert(pthread_create(&peer_thread, NULL, run_script_peer, &peer) == 0);
+    struct ap2cl_s *client = create_ptp_test_client(sockets[0], false);
+    ap2cl_test_prime_feedback_misses(client);
+    assert(pthread_create(&feedback, NULL, run_feedback, client) == 0);
+
+    /* The unanswered beat kills the channel 2 s after it was sent; STOP
+     * comes in shortly before that, so its quiet time is still running. */
+    wait_for_request(&peer);
+    usleep(1920 * 1000);
+    assert(!ap2cl_teardown(client));
+    void *answered = &peer;
+    assert(pthread_join(feedback, &answered) == 0);
+    assert(!answered);
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.requests == 2);
+    assert(atomic_load(&ptp_stops) == 1);
+    assert(peer.request_ms >= atomic_load(&ptp_stop_ms) + 150);
+    assert(ap2cl_destroy(client));
+    assert(close(sockets[1]) == 0);
+    puts("ap2_client PTP quiet second end path test passed");
 }
 
 typedef struct {
@@ -5438,6 +5577,8 @@ int main(int argc, char **argv)
     test_raop_rtsp_teardown_behind_exchange();
     test_raop_rtsp_peer_closed();
     test_native_teardown();
+    test_native_teardown_after_ptp_quiet();
+    test_ptp_quiet_holds_a_second_end_path();
     test_native_receiver_closed();
     test_apple_model_resolution();
     test_info_txt_fallback();
