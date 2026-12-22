@@ -3495,10 +3495,16 @@ static bool ap2_raop_compat_connect(struct ap2cl_s *p)
     }
 
     if (!raopcl_connect(p->raopcl, player_addr, p->device.port, p->volume > 0)) {
-        /* libraop does not expose the RTSP status of the failure, so a rejected
-         * password is not distinguishable from an unreachable device here. */
-        ap2_set_connect_error(p, AP2_CONNECT_ERROR_GENERIC, 0,
-                              "RAOP-compatible connect failed");
+        int status = raop_rtsp_failed_status(p->raop_rtsp);
+        ap2_connect_error_t kind = AP2_CONNECT_ERROR_GENERIC;
+        if (ap2_status_is_auth(status)) {
+            /* this route presents the password and the RAOP pairing secret */
+            bool presented_secret = (p->password && *p->password) ||
+                                    (p->secret && *p->secret);
+            kind = presented_secret ? AP2_CONNECT_ERROR_AUTH_FAILED
+                                    : AP2_CONNECT_ERROR_AUTH_REQUIRED;
+        }
+        ap2_set_connect_error(p, kind, status, "RAOP-compatible connect failed");
         ap2_raop_session_cleanup(p);
         return false;
     }
