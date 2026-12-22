@@ -12,6 +12,7 @@ import unittest
 
 BINARY = sys.argv.pop(1)
 ERROR_LINE = re.compile(r"^\[STATUS\] error code=(\S+) http=(\d+) ", re.MULTILINE)
+SANITIZER_REPORT = re.compile(r"Sanitizer|runtime error:")
 
 
 class RefusingReceiver:
@@ -71,6 +72,8 @@ class ConnectStatusTest(unittest.TestCase):
         finally:
             receiver.close()
         output = result.stdout + result.stderr
+        self.assertNotRegex(output, SANITIZER_REPORT)
+        self.assertEqual(result.returncode, 1, output)
         match = ERROR_LINE.search(output)
         self.assertIsNotNone(match, output)
         return match.group(1), int(match.group(2))
