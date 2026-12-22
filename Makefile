@@ -269,6 +269,7 @@ test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT
 	$(IO_TEST)
 	$(CLIENT_TEST)
 	python3 tests/check_session_setup.py $(CLIENT_TEST)
+	python3 tests/check_connect_status.py $(EXECUTABLE)
 	$(SESSION_TEST)
 	$(PTP_TEST)
 	$(PEERS_TEST)
