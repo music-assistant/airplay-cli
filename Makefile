@@ -335,6 +335,15 @@ test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT
 		$(call no_sanitizer_report,$$app_id_bad) && \
 		printf '%s\n' "$$app_id_ok" | grep -q "Streaming requires --cmdpipe" && \
 		printf '%s\n' "$$app_id_bad" | grep -q -- "--client-app-id takes"
+# --group-uuid takes a UUID and refuses anything else up front.
+	@group_ok="$$($(EXECUTABLE) --protocol airplay2 --group-uuid \
+		0a1b2c3d-0000-4000-8000-0011223344ff 127.0.0.1 2>&1 || true)"; \
+		group_bad="$$($(EXECUTABLE) --protocol airplay2 --group-uuid \
+		kitchen 127.0.0.1 2>&1 || true)"; \
+		$(call no_sanitizer_report,$$group_ok) && \
+		$(call no_sanitizer_report,$$group_bad) && \
+		printf '%s\n' "$$group_ok" | grep -q "Streaming requires --cmdpipe" && \
+		printf '%s\n' "$$group_bad" | grep -q -- "--group-uuid takes"
 
 $(RAOP_SESSION_TEST): tests/test_raop_session.c src/raop_session.c \
 		src/raop_session.h Makefile

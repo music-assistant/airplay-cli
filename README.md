@@ -245,6 +245,7 @@ cliairplay [options] --cmdpipe <path> <host_ip>
 | `--publish-ip <ip>` | Address advertised to devices (timing-peer lists) when it differs from the bind address (Docker bridge, NAT). |
 | `--name <name>` | Device name (native flow). |
 | `--hostname <host>` | Device hostname (native flow). |
+| `--group-uuid <uuid>` | AirPlay group UUID announced to the receiver (native flow with PTP timing). Pass the same one to every member of a sync group so that iOS shows them as one group ("Kitchen + Hall") instead of as separate sessions. Takes the 8-4-4-4-12 hex form. Default: a random one per connect. |
 | `--ptp` | Force PTP grandmaster timing (binds UDP 319/320, needs privilege). Default: auto by the SupportsPTP feature bit. |
 | `--timing <auto\|ptp\|ntp>` | Session timing. `auto` (default) follows the SupportsPTP bit (or `--ptp`); `ntp` forces the NTP responder — the escape for receivers that advertise PTP but never answer a clock probe (e.g. AirPlay-2 video-class TVs). An NTP-timed route never selects the buffered stream. |
 | `--buffered` | Force the buffered stream (type 103, RTP over TCP + PTP anchor) on a native PTP route. Default: auto by the SupportsBufferedAudio feature bit, except on Apple receivers and an in-code deny-list of measured-hostile models. `CLIAIRPLAY_BUFFERED=0\|1` outranks both — kill switch / fleet A/B lever. |

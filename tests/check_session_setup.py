@@ -33,6 +33,7 @@ class SessionSetupTest(unittest.TestCase):
                 self.assertEqual(setup["timingProtocol"], protocol)
                 self.assertEqual(setup["sessionUUID"], "test-session")
                 if protocol == "PTP":
+                    self.assertEqual(setup["groupUUID"], "test-group")
                     # SETPEERSX reuses the timing peer ID stored on the session.
                     self.assertEqual(setup["timingPeerInfo"]["ID"], "test-peer")
                 for key in RELAY_KEYS:

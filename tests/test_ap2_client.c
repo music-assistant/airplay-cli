@@ -79,6 +79,7 @@ char *ap2cl_test_adopt_info_txt(const char *caller_txt, const uint8_t *resp,
 bool ap2cl_test_env_enabled(const char *name, bool unset_default);
 bool ap2cl_test_mrp_type130_enabled(void);
 int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out);
+const char *ap2cl_test_resolve_group_uuid(struct ap2cl_s *p);
 bool ap2cl_test_control_relay_enabled(const char *txt, const char *am);
 int ap2cl_test_mrp_playback_state(struct ap2cl_s *p);
 bool ap2cl_test_mrp_session_eligible(bool encrypted, bool stored_credentials,
@@ -1747,6 +1748,41 @@ static void test_pairing_refusal_is_not_auth(void)
 
 /* Never declare the HomePod relay when its MediaRemote service is disabled,
  * and keep the default SETUP of untested receiver classes unchanged. */
+/* Members given one group UUID announce exactly that one on every connect;
+ * without it each connect draws its own, and a malformed one is refused. */
+static void test_group_uuid(void)
+{
+    ap2_device_info_t device = {.name = "test", .address = "127.0.0.1", .port = 7000};
+    ap2_audio_format_t format = {.sample_rate = 44100, .bit_depth = 16, .channels = 2};
+    struct ap2cl_s *client = ap2cl_create(&device, &format, NULL, NULL, NULL, NULL, 0, 50);
+    assert(client);
+
+    char first[40];
+    snprintf(first, sizeof(first), "%s", ap2cl_test_resolve_group_uuid(client));
+    assert(strlen(first) == 36);
+    assert(strcmp(first, ap2cl_test_resolve_group_uuid(client)) != 0);
+
+    static const char *const bad[] = {
+        "", "group", "0A1B2C3D-0000-4000-8000-00112233445",
+        "0A1B2C3D-0000-4000-8000-0011223344556", "0A1B2C3D-0000-4000-8000-00112233445G",
+        "0A1B2C3D00000-4000-8000-001122334455",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        assert(!ap2_group_uuid_valid(bad[i]));
+        ap2cl_set_group_uuid(client, bad[i]);
+    }
+    assert(!ap2_group_uuid_valid(NULL));
+    ap2cl_set_group_uuid(client, NULL);
+    snprintf(first, sizeof(first), "%s", ap2cl_test_resolve_group_uuid(client));
+    assert(strcmp(first, ap2cl_test_resolve_group_uuid(client)) != 0);
+
+    static const char shared[] = "0A1B2C3D-0000-4000-8000-0011223344FF";
+    ap2cl_set_group_uuid(client, "0a1b2c3d-0000-4000-8000-0011223344ff");
+    assert(strcmp(ap2cl_test_resolve_group_uuid(client), shared) == 0);
+    assert(strcmp(ap2cl_test_resolve_group_uuid(client), shared) == 0);
+    assert(ap2cl_destroy(client));
+}
+
 static void test_control_relay_eligibility(void)
 {
     assert(unsetenv("CLIAIRPLAY_CONTROL_RELAY") == 0);
@@ -5547,6 +5583,7 @@ int main(int argc, char **argv)
     test_native_flush_resume_reuses_rtsp_session();
     test_native_flush_rejects_receiver_error();
     test_env_toggle_parsing();
+    test_group_uuid();
     test_control_relay_eligibility();
     test_splice_default_resolution();
     test_rtp_ssrc();

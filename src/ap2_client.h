@@ -620,6 +620,14 @@ void ap2cl_set_client_name(struct ap2cl_s *p, const char *name);
  * receiver. */
 void ap2cl_set_client_app_id(struct ap2cl_s *p, const char *app_id);
 
+/* Set the AirPlay group UUID announced to the receiver. Sessions that share one
+ * show up in iOS as one group; without a valid one every connect uses a random
+ * one. Must be called before ap2cl_connect(). */
+void ap2cl_set_group_uuid(struct ap2cl_s *p, const char *uuid);
+
+/* Whether a string has the 8-4-4-4-12 hex form of a UUID. */
+bool ap2_group_uuid_valid(const char *uuid);
+
 /* Return the requested format and the /info-advertised format capabilities
  * (populated by the native flow's GET /info; zeroed otherwise). */
 void ap2cl_format_capabilities(struct ap2cl_s *p,

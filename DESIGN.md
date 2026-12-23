@@ -842,6 +842,15 @@ multiroom playback combining a stereo pair and a single HomePod. The Home app
 volume slider is not enabled by this declaration. Other OS releases and
 long-run reliability remain unverified.
 
+**One iOS entry per group.** SETUP names a `groupUUID`, repeated as
+`airPlayGroupID` in DEVICE_INFO field 42. iOS lists receivers whose sessions
+name different ones as separate now-playing entries, so a caller that plays to
+several passes all of them the same `--group-uuid`. Measured with two HomePods
+on OS 27.2.1 (2026-12-23): with a random UUID each, iOS listed them separately;
+with a shared one, the lock screen and player showed a single entry named after
+both ("Flur + Küche"). `sessionUUID` stayed random per connect and
+`groupContainsGroupLeader` false in both cases.
+
 **Channel keys.** The event (`Events-Salt`) and DataStream channel keys are
 HKDF-SHA512 over the pairing's full secret: the 32-byte X25519 shared secret
 after pair-verify, but the **full 64-byte SRP session key** after transient

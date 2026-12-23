@@ -86,6 +86,7 @@ typedef struct {
     char *udn;
     char *client_name;      /* sending app's name on receiver screens */
     char *client_app_id;    /* bundle ID of the sending app's iOS app */
+    char *group_uuid;       /* AirPlay 2 group UUID shared by a sync group */
 
     /* RAOP-specific */
     bool encrypt;
@@ -1795,6 +1796,7 @@ static int run_airplay2(cli_config_t *cfg)
         ap2cl_set_publish_ip(client, cfg->publish_ip);
     ap2cl_set_client_name(client, cfg->client_name);
     ap2cl_set_client_app_id(client, cfg->client_app_id);
+    ap2cl_set_group_uuid(client, cfg->group_uuid);
     ap2cl_set_ptp(client, cfg->route.ptp);
     if (cfg->splice_depth_ms > 0)
         ap2cl_set_splice_depth_ms(client, cfg->splice_depth_ms);
@@ -2422,6 +2424,9 @@ static void print_usage(const char *name)
     printf("  --publish-ip <ip>          Address advertised to devices (multi-homed hosts)\n");
     printf("  --name <name>              Device name\n");
     printf("  --hostname <hostname>      Device hostname\n");
+    printf("  --group-uuid <uuid>        AirPlay group UUID; pass the same one to every\n");
+    printf("                             member of a sync group so that iOS shows them as\n");
+    printf("                             one group (default: random per connect)\n");
     printf("  --txt <records>            mDNS TXT records (key=value pairs)\n");
     printf("  --ptp                      Force PTP grandmaster timing (native AP2;\n");
     printf("                             binds UDP 319/320, needs root; else auto by\n");
@@ -2491,6 +2496,7 @@ int main(int argc, char *argv[])
         {"udn",          required_argument, 0, 'U'},
         {"client-name",  required_argument, 0, 1017},
         {"client-app-id", required_argument, 0, 1018},
+        {"group-uuid",   required_argument, 0, 1019},
         {"samplerate",   required_argument, 0, 'r'},
         {"bitdepth",     required_argument, 0, 'b'},
         {"channels",     required_argument, 0, 'c'},
@@ -2555,6 +2561,7 @@ int main(int argc, char *argv[])
         case 'U': cfg.udn = optarg; break;
         case 1017: cfg.client_name = optarg; break;
         case 1018: cfg.client_app_id = optarg; break;
+        case 1019: cfg.group_uuid = optarg; break;
         case 'r': cfg.sample_rate = atoi(optarg); break;
         case 'b': cfg.bit_depth = atoi(optarg); break;
         case 'c': cfg.channels = atoi(optarg); break;
@@ -2634,6 +2641,10 @@ int main(int argc, char *argv[])
     if (cfg.client_app_id && !client_app_id_valid(cfg.client_app_id)) {
         fprintf(stderr, "--client-app-id takes 1 to %d ASCII letters, digits, '.' and '-'\n",
                 CLIENT_APP_ID_MAX);
+        return 1;
+    }
+    if (cfg.group_uuid && !ap2_group_uuid_valid(cfg.group_uuid)) {
+        fprintf(stderr, "--group-uuid takes a UUID (8-4-4-4-12 hex digits)\n");
         return 1;
     }
 

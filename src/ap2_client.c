@@ -466,6 +466,7 @@ struct ap2cl_s {
     char session_url[128];
     char session_uuid[40];
     char group_uuid[40];
+    char shared_group_uuid[40];  /* --group-uuid, empty if unset */
     uint32_t session_id;
     int cseq;
 
@@ -1308,6 +1309,18 @@ static void ap2_gen_uuid(char out[37])
              "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
              u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
              u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+}
+
+/* Settle the session's group UUID: the caller's shared one, else a random one
+ * per connect. */
+static void ap2_resolve_group_uuid(struct ap2cl_s *p)
+{
+    if (p->shared_group_uuid[0])
+        memcpy(p->group_uuid, p->shared_group_uuid, sizeof(p->group_uuid));
+    else
+        ap2_gen_uuid(p->group_uuid);
+    LOG_INFO("[AP2] group UUID %s (%s)", p->group_uuid,
+             p->shared_group_uuid[0] ? "shared" : "own");
 }
 
 /* Parse up to 8 bytes from a hex identifier string (e.g. the 16-char DACP ID).
@@ -2230,7 +2243,7 @@ static bool ap2_native_connect(struct ap2cl_s *p)
              uuid_bytes[4], uuid_bytes[5], uuid_bytes[6], uuid_bytes[7],
              uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11],
              uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]);
-    ap2_gen_uuid(p->group_uuid);
+    ap2_resolve_group_uuid(p);
 
     /* 1. GET /info */
     if (!ap2_native_get_info(p)) return false;
@@ -3718,6 +3731,24 @@ void ap2cl_set_client_app_id(struct ap2cl_s *p, const char *app_id)
     if (!p || !app_id) return;
     free(p->client_app_id);
     p->client_app_id = strdup(app_id);
+}
+
+bool ap2_group_uuid_valid(const char *uuid)
+{
+    if (!uuid || strlen(uuid) != 36) return false;
+    for (int i = 0; i < 36; i++) {
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? uuid[i] != '-' : !isxdigit((unsigned char)uuid[i])) return false;
+    }
+    return true;
+}
+
+void ap2cl_set_group_uuid(struct ap2cl_s *p, const char *uuid)
+{
+    if (!p || !ap2_group_uuid_valid(uuid)) return;
+    for (int i = 0; i < 36; i++)
+        p->shared_group_uuid[i] = (char)toupper((unsigned char)uuid[i]);
+    p->shared_group_uuid[36] = '\0';
 }
 
 /* Effective splice queue depth: the compiled default unless the caller
@@ -6573,6 +6604,13 @@ int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out)
     snprintf(p.timing_peer_id, sizeof(p.timing_peer_id), "test-peer");
     return ap2_make_session_setup(&p, "02:00:00:00:00:01", "02:00:00:00:00:02",
                                    "127.0.0.1", true, 12345, 123, out);
+}
+
+/* The group UUID a connect of this client would use. */
+const char *ap2cl_test_resolve_group_uuid(struct ap2cl_s *p)
+{
+    ap2_resolve_group_uuid(p);
+    return p->group_uuid;
 }
 
 bool ap2cl_test_control_relay_enabled(const char *txt, const char *am)
