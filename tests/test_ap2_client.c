@@ -51,6 +51,8 @@ bool ap2cl_test_splice_default(const char *txt, const char *am);
 uint32_t ap2cl_test_rtp_ssrc(bool ptp, bool buffered, uint32_t session_id,
                              const ap2_audio_format_t *format);
 void ap2cl_test_set_anchor_valid(struct ap2cl_s *p, bool valid);
+void ap2cl_test_remote_command(struct ap2cl_s *p, ap2_remote_command_t command,
+                               uint64_t age_ms);
 bool ap2cl_test_anchor_valid(struct ap2cl_s *p);
 uint64_t ap2cl_test_head_ts(struct ap2cl_s *p);
 void ap2cl_test_set_head_ts(struct ap2cl_s *p, uint64_t head);
@@ -78,9 +80,9 @@ char *ap2cl_test_adopt_info_txt(const char *caller_txt, const uint8_t *resp,
                                 size_t len, bool *apple_model);
 bool ap2cl_test_env_enabled(const char *name, bool unset_default);
 bool ap2cl_test_mrp_type130_enabled(void);
-int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out);
+int ap2cl_test_session_setup(bool use_ptp, const char *model, bool shared_group, uint8_t **out);
 const char *ap2cl_test_resolve_group_uuid(struct ap2cl_s *p);
-bool ap2cl_test_control_relay_enabled(const char *txt, const char *am);
+bool ap2cl_test_control_relay_enabled(const char *txt, const char *am, bool shared_group);
 int ap2cl_test_mrp_playback_state(struct ap2cl_s *p);
 bool ap2cl_test_mrp_session_eligible(bool encrypted, bool stored_credentials,
                                      bool apple_model);
@@ -1746,8 +1748,6 @@ static void test_pairing_refusal_is_not_auth(void)
     puts("ap2_client pairing refusal classification tests passed");
 }
 
-/* Never declare the HomePod relay when its MediaRemote service is disabled,
- * and keep the default SETUP of untested receiver classes unchanged. */
 /* Members given one group UUID announce exactly that one on every connect;
  * without it each connect draws its own, and a malformed one is refused. */
 static void test_group_uuid(void)
@@ -1783,26 +1783,33 @@ static void test_group_uuid(void)
     assert(ap2cl_destroy(client));
 }
 
+/* Never declare the HomePod relay when its MediaRemote service is disabled,
+ * and keep the default SETUP of untested receiver classes unchanged. */
 static void test_control_relay_eligibility(void)
 {
     assert(unsetenv("CLIAIRPLAY_CONTROL_RELAY") == 0);
     assert(unsetenv("CLIAIRPLAY_MRP") == 0);
-    assert(ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL));
+    assert(ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL, false));
     assert(ap2cl_test_control_relay_enabled(
-        "features=0x0 model=AudioAccessory5,1 osvers=27.2", NULL));
-    assert(ap2cl_test_control_relay_enabled(NULL, "AudioAccessory1,1"));
+        "features=0x0 model=AudioAccessory5,1 osvers=27.2", NULL, false));
+    assert(ap2cl_test_control_relay_enabled(NULL, "AudioAccessory1,1", false));
     /* Other receivers and missing discovery data retain their old SETUP. */
-    assert(!ap2cl_test_control_relay_enabled("model=AppleTV11,1", NULL));
-    assert(!ap2cl_test_control_relay_enabled("model=Sonos", NULL));
-    assert(!ap2cl_test_control_relay_enabled(NULL, NULL));
-    assert(!ap2cl_test_control_relay_enabled("othermodel=AudioAccessory5,1", NULL));
+    assert(!ap2cl_test_control_relay_enabled("model=AppleTV11,1", NULL, false));
+    /* an Apple TV gets it as a member of a group only, a third party never */
+    assert(ap2cl_test_control_relay_enabled("model=AppleTV11,1", NULL, true));
+    assert(ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL, true));
+    assert(!ap2cl_test_control_relay_enabled("model=Sonos", NULL, true));
+    assert(!ap2cl_test_control_relay_enabled("model=Sonos", NULL, false));
+    assert(!ap2cl_test_control_relay_enabled(NULL, NULL, false));
+    assert(!ap2cl_test_control_relay_enabled("othermodel=AudioAccessory5,1", NULL, false));
     assert(setenv("CLIAIRPLAY_CONTROL_RELAY", "0", 1) == 0);
-    assert(!ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL));
+    assert(!ap2cl_test_control_relay_enabled("model=AppleTV11,1", NULL, true));
+    assert(!ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL, false));
     assert(setenv("CLIAIRPLAY_CONTROL_RELAY", "1", 1) == 0);
-    assert(ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL));
-    assert(!ap2cl_test_control_relay_enabled("model=Sonos", NULL));
+    assert(ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL, false));
+    assert(!ap2cl_test_control_relay_enabled("model=Sonos", NULL, false));
     assert(setenv("CLIAIRPLAY_MRP", "0", 1) == 0);
-    assert(!ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL));
+    assert(!ap2cl_test_control_relay_enabled("model=AudioAccessory5,1", NULL, false));
     assert(unsetenv("CLIAIRPLAY_CONTROL_RELAY") == 0);
     assert(unsetenv("CLIAIRPLAY_MRP") == 0);
     puts("ap2_client HomePod control relay eligibility tests passed");
@@ -2457,6 +2464,100 @@ static void test_splice_standby_publishes_paused(void)
     assert(ap2cl_resume(client, 0, NULL) == AP2_COMMIT_OK);
     assert(ap2cl_test_mrp_playback_state(client) == AP2_MRP_PLAYBACK_PLAYING);
     assert(ap2cl_destroy(client));
+}
+
+static void record_remote_command(ap2_remote_command_t command, int64_t value,
+                                  void *userdata)
+{
+    (void)value;
+    *(int *)userdata = (int)command;
+}
+
+/* An Apple TV in a group sends nothing for a press of its remote once it was
+ * told of a pause. It gets the halted timeline only, and the pause it sends for
+ * the next press is reported as play. Without a group nothing changes. */
+static void test_grouped_apple_tv_pause(bool grouped)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = sockets[1];
+    /* registration, item, commands, state, client; pause; resume */
+    peer->expected_requests = grouped ? 8 : 9;
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_command_peer, peer) == 0);
+
+    ap2_device_info_t device = {
+        .name = "grouped pause test",
+        .address = "127.0.0.1",
+        .port = 7000,
+        .txt_records = "model=AppleTV11,1 features=0x4A7FDFD5,0x3C177FDE",
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    if (grouped)
+        ap2cl_set_group_uuid(client, "0A1B2C3D-0000-4000-8000-0011223344FF");
+    int reported = -1;
+    ap2cl_set_remote_command_callback(client, record_remote_command, &reported);
+    ap2cl_force_native(client);
+    ap2cl_test_set_use_ptp(client, true);
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+    ap2cl_test_set_splice(client, true);
+    assert(ap2cl_start(client, 0, NULL) == AP2_COMMIT_OK);
+    ap2cl_test_set_first_packet(client, false);
+    ap2cl_test_set_anchor_valid(client, true);
+    struct ap2_mrp_ctx *mrp = ap2_mrp_create(
+        "127.0.0.1", 7000, NULL, "0011223344556677", "sender",
+        "11111111-1111-1111-1111-111111111111",
+        "22222222-2222-2222-2222-222222222222", NULL, 0);
+    assert(mrp);
+    ap2cl_test_set_mrp(client, mrp);
+    assert(ap2cl_mrp_push(client) == 200);
+    ap2cl_test_remote_command(client, AP2_REMOTE_COMMAND_PAUSE, 0);
+    assert(reported == AP2_REMOTE_COMMAND_PAUSE);
+
+    ap2cl_pause(client);
+    ap2cl_mrp_publish_playback_state(client);
+    /* a repeat of the same press is still a pause */
+    ap2cl_test_remote_command(client, AP2_REMOTE_COMMAND_PAUSE, 0);
+    assert(reported == AP2_REMOTE_COMMAND_PAUSE);
+    ap2cl_test_remote_command(client, AP2_REMOTE_COMMAND_PAUSE, 2000);
+    assert(reported == (grouped ? AP2_REMOTE_COMMAND_PLAY
+                                : AP2_REMOTE_COMMAND_PAUSE));
+    ap2cl_test_remote_command(client, AP2_REMOTE_COMMAND_NEXT, 2000);
+    assert(reported == AP2_REMOTE_COMMAND_NEXT);
+
+    ap2cl_play(client);
+    ap2cl_mrp_publish_playback_state(client);
+    ap2cl_test_remote_command(client, AP2_REMOTE_COMMAND_PAUSE, 2000);
+    assert(reported == AP2_REMOTE_COMMAND_PAUSE);
+
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    int next = 5;
+    assert(request_has(&peer->requests[next], "updateMRNowPlayingInfo"));
+    assert(bplist_contains_zero_real(peer->requests[next].body,
+                                     (size_t)peer->requests[next].body_len));
+    next++;
+    if (!grouped)
+        assert(request_has(&peer->requests[next++], "updateMRPlaybackState"));
+    assert(request_has(&peer->requests[next++], "updateMRNowPlayingInfo"));
+    assert(request_has(&peer->requests[next++], "updateMRPlaybackState"));
+    assert(next == peer->request_count);
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    free(peer);
+    printf("ap2_client Apple TV pause %s a group test passed\n",
+           grouped ? "in" : "without");
 }
 
 /* MediaRemote publication over a scripted RTSP peer: a track change reaches
@@ -5553,11 +5654,11 @@ static void test_libraop_ntp_follows_host_clock(void)
 int main(int argc, char **argv)
 {
     /* Emit real SETUP payloads for the independent Python plist decoder. */
-    if (argc == 4 && strcmp(argv[1], "--session-setup") == 0) {
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--session-setup") == 0) {
         assert(strcmp(argv[2], "PTP") == 0 || strcmp(argv[2], "NTP") == 0);
         uint8_t *data = NULL;
         int len = ap2cl_test_session_setup(strcmp(argv[2], "PTP") == 0,
-                                           argv[3], &data);
+                                           argv[3], argc == 5, &data);
         assert(len > 0);
         assert(fwrite(data, 1, (size_t)len, stdout) == (size_t)len);
         free(data);
@@ -5592,6 +5693,8 @@ int main(int argc, char **argv)
     test_splice_pause_keeps_line_hot();
     test_stock_pause_resume_reanchors();
     test_mrp_bundle_and_pause_publish();
+    test_grouped_apple_tv_pause(false);
+    test_grouped_apple_tv_pause(true);
     test_splice_standby_publishes_paused();
     test_mrp_identical_metadata_skip();
     test_mrp_artwork_push_status();
