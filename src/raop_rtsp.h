@@ -31,4 +31,8 @@ bool raop_rtsp_teardown(struct rtspcl_s *rtsp);
  * as opposed to it being open or reset. */
 bool raop_rtsp_peer_closed(struct rtspcl_s *rtsp);
 
+/* The RTSP status the receiver refused the last request with, or 0 when it
+ * accepted it or did not answer. */
+int raop_rtsp_failed_status(struct rtspcl_s *rtsp);
+
 #endif /* RAOP_RTSP_H */

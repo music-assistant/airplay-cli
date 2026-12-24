@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <poll.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <inttypes.h>
@@ -75,6 +76,15 @@ extern log_level *loglevel;
 #define AP2_RTSP_FEEDBACK_TIMEOUT_MS 2000
 #define AP2_RTSP_METADATA_TIMEOUT_MS 5000
 #define AP2_RTSP_ARTWORK_TIMEOUT_MS  15000
+/* A buffered stream's anchor. Some receivers (Edifier MS50A, LinkPlay firmware)
+ * do not 400 an anchor that arrives before their PTP clock has locked onto ours,
+ * as a strict receiver does; they hold the answer until the lock is in, which
+ * on a fresh session normally takes ~0.5 s from their first Delay_Req and
+ * rarely a little more than the 2 s control budget (an Edifier answered 400
+ * after 2.02-2.03 s, which a 2 s read had already given up on, killing the
+ * session). The anchor retry loop below keeps each try within what is left of
+ * AP2_ANCHOR_WINDOW_MS. */
+#define AP2_RTSP_ANCHOR_TIMEOUT_MS   5000
 /* A caller ending the session waits on the TEARDOWN answer, so an unresponsive
  * receiver must not hold it up for long. */
 #define AP2_RTSP_TEARDOWN_TIMEOUT_MS 1000
@@ -84,8 +94,15 @@ extern log_level *loglevel;
  * session pops — so it stays well inside the queue the sender paces to
  * (AP2_SPLICE_PACING_MS, only ever raised per device). A frame this small
  * normally leaves in microseconds; the budget is what a receiver that has
- * stopped reading altogether costs, and nothing waits on the answer. */
+ * stopped reading altogether costs, and nothing waits on the answer. The PTP
+ * quiet time before the write (AP2_PTP_QUIET_MS) comes out of it. */
 #define AP2_RTSP_FAREWELL_TIMEOUT_MS 250
+/* How long our PTP traffic to a receiver has stopped before the session's end
+ * (a TEARDOWN, or closing its connections) reaches it. A Sonos receiver that
+ * gets the end while it still owes the Delay_Req for our last Sync, which it
+ * sends within about 10 ms, locks up its AirPlay service until a power
+ * cycle. */
+#define AP2_PTP_QUIET_MS             150
 #define AP2_FEEDBACK_INTERVAL_MS     2000
 /* A single missed keepalive beat must not kill an otherwise healthy session:
  * receivers ride out multi-second local network blackouts (wifi roams, DFS
@@ -106,6 +123,14 @@ extern log_level *loglevel;
  * render from it; closer, Sonos receivers lost the start of the audio or
  * seated late. */
 #define AP2_ANCHOR_RETRY_LEAD_MS     750
+/* The whole anchor retry loop, every try's wait for its answer included: the
+ * server waits 7 s for the start's [STATUS] started (AIRPLAY_START_ACK_TIMEOUT_MS)
+ * and needs the rest for the ack itself. */
+#define AP2_ANCHOR_WINDOW_MS         6000
+/* The pause between anchor tries, and the least of the window a try needs to
+ * be worth sending (a strict receiver's 400 is one round trip). */
+#define AP2_ANCHOR_RETRY_PAUSE_MS    500
+#define AP2_ANCHOR_MIN_TRY_MS        100
 /* Receiver clock readiness, measured from its PTP probe streak (Delay_Req/
  * Pdelay_Req RX tracked per peer by the timing engine or the shared daemon).
  * A third-party receiver seats its render position once, with whatever
@@ -405,6 +430,8 @@ struct ap2cl_s {
     bool use_buffered;          /* resolved: buffered active (needs PTP) */
     int buffered_sock;          /* TCP connection to the receiver's dataPort */
     bool anchored;              /* a rate-1 SETRATEANCHORTIME is in force */
+    int anchor_timeout_ms;      /* a SETRATEANCHORTIME's read timeout while the
+                                 * retry loop bounds it; 0 for the default */
     uint32_t anchor_rtp;        /* accepted rate-1 anchor: this rtp renders */
     uint64_t anchor_ns;         /* at this master-clock ns */
     bool buffered_paused;       /* rate-0 freeze at paused_rtp is in force */
@@ -455,6 +482,11 @@ struct ap2cl_s {
 
     /* PTP timing selection */
     bool use_ptp;      /* resolved: PTP grandmaster timing active this session */
+    /* Held for the whole quiet (see AP2_PTP_QUIET_MS), so a second end path
+     * waits until it is over. Its holder never takes rtsp_lock: an end path
+     * can come in holding that one. */
+    pthread_mutex_t ptp_quiet_lock;
+    bool ptp_quiet;    /* the quiet is over; guarded by ptp_quiet_lock */
     bool ptp_forced;   /* ap2cl_set_ptp() was called (overrides auto-detect) */
     bool ptp_enabled;  /* value passed to ap2cl_set_ptp() */
     bool ptp_shared;   /* prefer a shared PTP daemon clock (multi-room) if present */
@@ -695,6 +727,26 @@ static bool ap2_rtsp_write_request(struct ap2cl_s *p, const char *method,
     return sent;
 }
 
+/* Stop our PTP traffic to the receiver and wait out AP2_PTP_QUIET_MS, once
+ * per session. Every path that ends a PTP session calls this before the end
+ * goes out. The engine keeps answering the receiver's Delay_Req meanwhile. */
+static void ap2_ptp_quiet(struct ap2cl_s *p)
+{
+    if (!p->use_ptp) return;
+    pthread_mutex_lock(&p->ptp_quiet_lock);
+    if (!p->ptp_quiet) {
+        if (ap2_ptp_shared_active(p->ptp))
+            ap2_ptp_shared_unregister(p->ptp, p->device.address);
+        else
+            ap2_ptp_set_peers(p->ptp, NULL, 0);
+        /* A signal does not cut the quiet short. */
+        struct timespec quiet = {.tv_nsec = AP2_PTP_QUIET_MS * 1000000L};
+        while (nanosleep(&quiet, &quiet) < 0 && errno == EINTR) {}
+        p->ptp_quiet = true;
+    }
+    pthread_mutex_unlock(&p->ptp_quiet_lock);
+}
+
 /* Say goodbye on a control channel that is about to be abandoned.
  *
  * A receiver whose sender disappears keeps the session armed: it plays out what
@@ -713,6 +765,7 @@ static void ap2_rtsp_farewell_teardown(struct ap2cl_s *p)
 {
     if (!p->rtsp_established || p->sock_fd < 0 || !*p->session_url) return;
     uint64_t started_ms = ap2_io_monotonic_ms();
+    ap2_ptp_quiet(p);
     const char *phase = NULL;
     if (ap2_rtsp_write_request(p, "TEARDOWN", p->session_url, NULL, 0, NULL,
                                NULL, p->cseq++, started_ms,
@@ -766,6 +819,7 @@ static void ap2_mark_rtsp_dead(struct ap2cl_s *p, const char *method,
         if (request_intact && saved_errno == ETIMEDOUT &&
             strcmp(method, "TEARDOWN") != 0)
             ap2_rtsp_farewell_teardown(p);
+        ap2_ptp_quiet(p);
         shutdown(p->sock_fd, SHUT_RDWR);
     }
     errno = saved_errno;
@@ -777,6 +831,9 @@ static int ap2_rtsp_timeout_ms(struct ap2cl_s *p, const char *method,
     if (!p->rtsp_established) return AP2_RTSP_SETUP_TIMEOUT_MS;
     if (!strcmp(method, "TEARDOWN")) return AP2_RTSP_TEARDOWN_TIMEOUT_MS;
     if (!strcmp(uri, "/feedback")) return AP2_RTSP_FEEDBACK_TIMEOUT_MS;
+    if (!strcmp(method, "SETRATEANCHORTIME"))
+        return p->anchor_timeout_ms ? p->anchor_timeout_ms
+                                    : AP2_RTSP_ANCHOR_TIMEOUT_MS;
     if (content_type && !strncasecmp(content_type, "image/", 6))
         return AP2_RTSP_ARTWORK_TIMEOUT_MS;
     if (!strcmp(uri, "/command") || !strcmp(method, "SET_PARAMETER"))
@@ -2969,8 +3026,10 @@ static bool ap2_send_setrateanchortime(struct ap2cl_s *p, uint32_t rtp_time,
 /* Anchor a buffered stream's playback: rate-1 SETRATEANCHORTIME mapping the
  * current RTP head to the instant *ntp_start. A strict receiver 400s the
  * anchor until it has measured our clock (a second or two of Delay_Req), so
- * retry over the readiness window. A retry that would leave less than
- * AP2_ANCHOR_RETRY_LEAD_MS moves the instant and the RTP head forward
+ * retry over the readiness window, AP2_ANCHOR_WINDOW_MS at most with every
+ * try's wait for its answer included (a receiver that holds its answer until
+ * it has locked gets what is left of the window). A retry that would leave
+ * less than AP2_ANCHOR_RETRY_LEAD_MS moves the instant and the RTP head forward
  * together, to that lead past the retry, and writes the moved instant to
  * *ntp_start and *at_unix_ms. The first try sends the instant as given. With
  * held_rtp the anchor is a frame the receiver already holds, so a late retry
@@ -2983,8 +3042,27 @@ static bool ap2_buffered_anchor_start(struct ap2cl_s *p, uint64_t *ntp_start,
     bool anchored_ok = false;
     uint64_t anchor_ns = 0;
     uint32_t rtp = 0;
+    /* The window is elapsed time, so it runs on the monotonic clock; the NTP
+     * clock (wall time unless offset) only schedules the playback. */
+    uint64_t window_end_ms = ap2_io_monotonic_ms() + AP2_ANCHOR_WINDOW_MS;
     for (int try = 0; try < 12 && !anchored_ok; try++) {
-        if (try) usleep(500000);
+        /* A dead channel answers nothing any more: stop instead of spending
+         * the rest of the retry window on requests that cannot go out. */
+        if (atomic_load(&p->rtsp_dead)) break;
+        if (try) {
+            /* Pause only when a try still fits in the window after it. */
+            if (ap2_io_monotonic_ms() + AP2_ANCHOR_RETRY_PAUSE_MS +
+                    AP2_ANCHOR_MIN_TRY_MS > window_end_ms)
+                break;
+            usleep(AP2_ANCHOR_RETRY_PAUSE_MS * 1000);
+        }
+        /* A receiver that holds its answer gets what is left of the window. */
+        uint64_t mono_ms = ap2_io_monotonic_ms();
+        uint64_t left_ms = mono_ms < window_end_ms ? window_end_ms - mono_ms : 0;
+        if (left_ms < AP2_ANCHOR_MIN_TRY_MS) break;
+        p->anchor_timeout_ms = left_ms < AP2_RTSP_ANCHOR_TIMEOUT_MS
+                                   ? (int)left_ms
+                                   : AP2_RTSP_ANCHOR_TIMEOUT_MS;
         uint64_t now_ntp = raopcl_get_ntp(NULL);
         uint64_t floor_ntp = now_ntp + MS2NTP(AP2_ANCHOR_RETRY_LEAD_MS);
         if (try && *ntp_start < floor_ntp) {
@@ -3013,6 +3091,7 @@ static bool ap2_buffered_anchor_start(struct ap2cl_s *p, uint64_t *ntp_start,
         rtp = held_rtp ? *held_rtp : p->rtp_timestamp;
         anchored_ok = ap2_send_setrateanchortime(p, rtp, anchor_ns, 1);
     }
+    p->anchor_timeout_ms = 0;
     if (!anchored_ok) {
         LOG_ERROR("[AP2] Unable to establish buffered playback anchor");
         return false;
@@ -3416,10 +3495,16 @@ static bool ap2_raop_compat_connect(struct ap2cl_s *p)
     }
 
     if (!raopcl_connect(p->raopcl, player_addr, p->device.port, p->volume > 0)) {
-        /* libraop does not expose the RTSP status of the failure, so a rejected
-         * password is not distinguishable from an unreachable device here. */
-        ap2_set_connect_error(p, AP2_CONNECT_ERROR_GENERIC, 0,
-                              "RAOP-compatible connect failed");
+        int status = raop_rtsp_failed_status(p->raop_rtsp);
+        ap2_connect_error_t kind = AP2_CONNECT_ERROR_GENERIC;
+        if (ap2_status_is_auth(status)) {
+            /* this route presents the password and the RAOP pairing secret */
+            bool presented_secret = (p->password && *p->password) ||
+                                    (p->secret && *p->secret);
+            kind = presented_secret ? AP2_CONNECT_ERROR_AUTH_FAILED
+                                    : AP2_CONNECT_ERROR_AUTH_REQUIRED;
+        }
+        ap2_set_connect_error(p, kind, status, "RAOP-compatible connect failed");
         ap2_raop_session_cleanup(p);
         return false;
     }
@@ -3466,6 +3551,7 @@ struct ap2cl_s *ap2cl_create(
     pthread_mutex_init(&p->mrp_publish_lock, NULL);
     pthread_mutex_init(&p->rtx_lock, NULL);
     pthread_mutex_init(&p->clock_verify_lock, NULL);
+    pthread_mutex_init(&p->ptp_quiet_lock, NULL);
     atomic_init(&p->clock_verify_thread_stop, true);
     atomic_init(&p->rtx_stop, true);
     atomic_init(&p->rtx_requested, 0);
@@ -3577,6 +3663,7 @@ bool ap2cl_destroy(struct ap2cl_s *p)
     pthread_mutex_destroy(&p->mrp_publish_lock);
     pthread_mutex_destroy(&p->rtx_lock);
     pthread_mutex_destroy(&p->clock_verify_lock);
+    pthread_mutex_destroy(&p->ptp_quiet_lock);
     if (p->data_sock >= 0) close(p->data_sock);
     if (p->ctrl_sock >= 0) close(p->ctrl_sock);
     if (p->events_sock >= 0) close(p->events_sock);
@@ -3772,6 +3859,7 @@ bool ap2cl_disconnect(struct ap2cl_s *p)
         /* Publish the final stopped state before disconnecting MediaRemote,
          * while the encrypted RTSP session is still live. */
         ap2_mrp_publish_playback(p, AP2_MRP_PLAYBACK_STOPPED, true);
+        ap2_ptp_quiet(p);
         pthread_mutex_lock(&p->mrp_publish_lock);
         pthread_mutex_lock(&p->mrp_lock);
         struct ap2_mrp_ctx *mrp = p->mrp;
@@ -3819,6 +3907,7 @@ bool ap2cl_teardown(struct ap2cl_s *p)
     if (!p) return false;
     if (p->flow != FLOW_NATIVE_AP2) return raop_rtsp_teardown(p->raop_rtsp);
     if (p->sock_fd < 0) return false;
+    ap2_ptp_quiet(p);
     uint8_t *resp = NULL; int resp_len = 0;
     int status = ap2_rtsp_send(p, "TEARDOWN", p->session_url, NULL, 0, NULL,
                                &resp, &resp_len);

@@ -19,6 +19,7 @@
 /* Defined by rtsp_client.c but left out of its header. */
 int rtspcl_get_serv_sock(struct rtspcl_s *p);
 bool rtspcl_teardown(struct rtspcl_s *p);
+int rtspcl_status(struct rtspcl_s *p);
 
 #define RAOP_RTSP_TEARDOWN_TIMEOUT_MS 1000
 
@@ -101,4 +102,10 @@ bool raop_rtsp_peer_closed(struct rtspcl_s *rtsp)
         return false;
     }
     return n == 0;
+}
+
+int raop_rtsp_failed_status(struct rtspcl_s *rtsp)
+{
+    int status = rtsp ? rtspcl_status(rtsp) : 0;
+    return status == 200 ? 0 : status;
 }
