@@ -225,6 +225,23 @@ static void test_engine_start_serves_device_before_setpeers(void)
     ap2_ptp_destroy(ctx);
 }
 
+/* A running engine stops sending timing once its peers are cleared. */
+static void test_engine_goes_quiet_when_peers_are_cleared(void)
+{
+    sends_reset();
+    struct ap2_ptp_ctx *ctx = ap2_ptp_create();
+    assert(ctx);
+    assert(ap2_ptp_engine_start(ctx, any_iface(), "192.0.2.10"));
+    assert(wait_for_sends(2000));
+
+    ap2_ptp_set_peers(ctx, NULL, 0);
+    /* A Sync being sent as the peers go is still counted. */
+    usleep(50000);
+    assert_silent_to("192.0.2.10", 400);
+
+    ap2_ptp_destroy(ctx);
+}
+
 /* A receiver the engine serves stops being served the moment its own clock is
  * followed, on an engine that is already running. */
 static void test_engine_follows_receiver_mid_session(void)
@@ -774,6 +791,8 @@ int main(int argc, char **argv)
         {"engine_without_peers_stays_silent", test_engine_without_peers_stays_silent},
         {"engine_start_serves_device_before_setpeers",
          test_engine_start_serves_device_before_setpeers},
+        {"engine_goes_quiet_when_peers_are_cleared",
+         test_engine_goes_quiet_when_peers_are_cleared},
         {"engine_follows_receiver_mid_session", test_engine_follows_receiver_mid_session},
         {"engine_reannounces_once_after_peer_kick",
          test_engine_reannounces_once_after_peer_kick},

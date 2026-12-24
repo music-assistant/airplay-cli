@@ -272,6 +272,7 @@ test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT
 	$(IO_TEST)
 	$(CLIENT_TEST)
 	python3 tests/check_session_setup.py $(CLIENT_TEST)
+	python3 tests/check_connect_status.py $(EXECUTABLE)
 	$(SESSION_TEST)
 	$(PTP_TEST)
 	$(PEERS_TEST)
@@ -418,9 +419,14 @@ $(IO_TEST): tests/test_ap2_io.c src/ap2_io.c src/ap2_io.h Makefile
 	$(CC) $(TEST_CFLAGS) -Isrc tests/test_ap2_io.c src/ap2_io.c \
 		$(EXTRA_LDFLAGS) -lpthread -o $@
 
+# The client under test reaches these PTP calls through tests/test_ap2_client.c,
+# which records when a session stops its PTP traffic.
+CLIENT_TEST_DEFINES = -Dap2_ptp_shared_active=ap2cl_test_ptp_shared_active \
+	-Dap2_ptp_shared_unregister=ap2cl_test_ptp_shared_unregister \
+	-Dap2_ptp_set_peers=ap2cl_test_ptp_set_peers
 build/tests/ap2_client.o: src/ap2_client.c Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(INCLUDE) -DAP2_TESTING $< -c -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(INCLUDE) -DAP2_TESTING $(CLIENT_TEST_DEFINES) $< -c -o $@
 
 build/tests/ap2_mrp.o: src/ap2_mrp.c Makefile
 	@mkdir -p $(dir $@)

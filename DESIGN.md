@@ -1326,12 +1326,23 @@ deny-list entry, not a policy retreat.
   out in full and simply was not answered, so the goodbye appends at a frame
   boundary: a peer that reset or closed the connection is already gone, and a
   request that died mid-write left a partial frame no further write can follow.
-  Its 250 ms budget keeps it inside the queue the sender paces to, so it lands
-  while audio is still queued — the clean case. The response is never read;
+  Its 250 ms budget, which includes the PTP quiet time below, keeps it inside
+  the queue the sender paces to, so it lands while audio is still queued — the
+  clean case. The response is never read;
   nothing depends on it, and only the write nonce advances, so none is reused.
   Best-effort by nature: a receiver wedged badly enough to miss three
   keepalives may never read it, and the socket shutdown follows immediately.
   An unanswered `TEARDOWN` gets no farewell: it was the goodbye already.
+- **PTP quiet before the end** — a PTP session stops its PTP traffic to the
+  receiver 150 ms before its end reaches it: before the `TEARDOWN` (stop, exit
+  cleanup, farewell) and before any of its connections is closed. A stream on
+  the shared daemon unregisters its receiver (the registration is per process,
+  so other streams and receivers keep their timing); the in-process engine
+  clears its peers and keeps answering `Delay_Req`. Sonos receivers (firmware
+  98.1) need it: an end that arrives while the receiver still owes the
+  `Delay_Req` for our last `Sync` — it sends it 1–10 ms after the `Sync` —
+  can lock up its AirPlay service (port 7000 accepts, `GET /info` never
+  answers) until a power cycle. Every PTP receiver gets the same order.
 - **Stop** — `ACTION=STOP` sends the `TEARDOWN` at once, on every route, and
   only then reports `[STATUS] stopped`, because the caller ends the process
   when it reads that line; the exit cleanup reaches the receiver only after

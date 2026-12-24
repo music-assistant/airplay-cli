@@ -1542,9 +1542,12 @@ static int run_raop(cli_config_t *cfg)
     /* Connect */
     LOG_INFO("Connecting to %s:%d via RAOP", inet_ntoa(player_addr), cfg->port);
     if (!raopcl_connect(client, player_addr, cfg->port, cfg->volume > 0)) {
-        /* libraop does not expose the RTSP status of the failure, so a rejected
-         * password is not distinguishable from an unreachable device here. */
-        status_error_ex(ERROR_CODE_CONNECT_FAILED, 0,
+        int http = raop_rtsp_failed_status(rtsp);
+        const char *code = ERROR_CODE_CONNECT_FAILED;
+        if (http == 401 || http == 403)
+            code = (password || (cfg->secret && *cfg->secret))
+                       ? ERROR_CODE_AUTH_FAILED : ERROR_CODE_AUTH_REQUIRED;
+        status_error_ex(code, http,
                         local_network_blocked(cfg->host, cfg->port)
                             ? LOCAL_NETWORK_BLOCKED_DETAIL
                             : "RAOP connect failed",
