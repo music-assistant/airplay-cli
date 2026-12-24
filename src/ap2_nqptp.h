@@ -2,8 +2,8 @@
  * AirPlay 2 PTP - NQPTP compatibility for the PTP daemon
  *
  * shairport-sync gets its sender's clock from nqptp, which needs UDP 319/320
- * like the daemon, so the daemon serves nqptp's client interface (SMI
- * version 11) itself:
+ * like the daemon, so with --nqptp-compat the daemon serves nqptp's client
+ * interface (SMI version 11) itself:
  *
  *   control  "<smi> T [<ip> ...]", "<smi> B|E|P" to localhost:9000, no reply.
  *            T follows the first ip (none: nothing), B play, E stop, P pause.

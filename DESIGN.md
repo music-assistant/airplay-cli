@@ -258,8 +258,10 @@ authority. The engine (`ap2_ptp.c`) implements:
 - **Delay_Resp** (E2E, used by Sonos) and **Pdelay_Resp + Follow_Up** (peer
   delay) responders, unicast to the requester.
 - **Hold-grandmaster** — full BMCA and slave machinery exist (announce
-  parsing, dataset comparison, EMA-smoothed offset tracking with a 1 ms snap,
-  3 s peer-silence reversion), but by default the engine records a competing
+  parsing, dataset comparison, offset tracking (`ap2_ptp_offset.c`, shared
+  with followed receivers: it follows the least delayed Syncs, since over
+  Wi-Fi a Sync is often tens of ms late), 3 s peer-silence reversion), but by
+  default the engine records a competing
   Announce without surrendering the timeline. Receivers only follow masters
   from the SETPEERS timing-peer list — i.e. us — so giving up the timeline
   mutes them. The BMCA/slave path remains for diagnostics and the synthetic
@@ -275,8 +277,9 @@ grandmaster — but MA spawns one cliairplay per device. The split
   once (privileged: root or `CAP_NET_BIND_SERVICE`; exits with code 2 when it
   cannot bind), publishes the elected clock to POSIX shm `/cliairplay-ptp`
   and serves the control channel until SIGINT/SIGTERM. The shm sample carries
-  the master clock ID and the local→master offset on the shared
-  CLOCK_REALTIME timebase, in a version-stamped, lock-free double buffer
+  the master clock ID and the local→master offset on the shared host clock
+  (`host_clock.h`: the raw monotonic clock plus `--clock-offset-ns`, or
+  CLOCK_REALTIME without it), in a version-stamped, lock-free double buffer
   (writer fills `main`, barrier, copies to `secondary`; readers accept a
   snapshot only when both halves match byte-for-byte).
 - **Control channel** — localhost UDP `127.0.0.1:9010` (deliberately not
@@ -285,10 +288,12 @@ grandmaster — but MA spawns one cliairplay per device. The split
   probe, `Q <ip>` query the receiver's clock-exchange streak (§6, clock
   readiness); nqptp's `T`/`B`/`E`/`P` are accepted, with `T` treated as an
   additive register (each stream registers its own receiver; the daemon
-  aggregates). Registrations carry the stream's pid (`pid=<n>`) and the
-  daemon drops them once that pid is gone, so a stream the server kills
-  without a clean teardown does not keep its receiver in the peer set; freed
-  slots are reused.
+  aggregates). This is not nqptp's interface: shairport-sync's messages
+  start with its interface name and are served on 9000 instead (§5a).
+  Registrations carry the stream's pid (`pid=<n>`) and the daemon drops them
+  once that pid is gone, so a stream the server kills without a clean
+  teardown does not keep its receiver in the peer set; freed slots are
+  reused.
 - **Streams with `--ptp-shared`** — probe the daemon, attach the shm
   read-only, register their receiver IP, and use the published clock for the
   SETUP `timingPeerInfo.ClockID` and the realtime sync packets — without
@@ -318,8 +323,8 @@ grandmaster — but MA spawns one cliairplay per device. The split
   the shm sample (layout v4, one per timing peer); a stream picks the entry
   for its own registered receiver, so
   `ap2_ptp_master_clock_id()`/`ap2_ptp_master_now_ns()` and with them the
-  realtime sync packets and the START anchor (shifted from host
-  CLOCK_REALTIME into the followed timeline) are per receiver. They answer
+  realtime sync packets and the START anchor (shifted from the
+  host clock into the followed timeline) are per receiver. They answer
   in our clock until the followed clock has locked, so on a switch
   mid-session the timeline's clock changes under a running stream: the next
   sync packet freezes the anchor line (§6) afresh in the new clock. The
@@ -333,6 +338,35 @@ grandmaster — but MA spawns one cliairplay per device. The split
   its own clock or stays silent. The engine logs that once per streak
   (`Receiver <ip> probes our clock ... but keeps announcing its own
   grandmaster`); nothing acts on it.
+
+## 5a. NQPTP compatibility (`--nqptp-compat`)
+
+shairport-sync follows its sender's clock through nqptp, which needs 319/320
+too. With `--nqptp-compat` the daemon serves nqptp's client interface itself
+(`ap2_nqptp.c`, SMI version 11). Off by default.
+
+- **Interface**: `"<smi> T [<ip> ...]"` / `B` / `E` / `P` datagrams to
+  `localhost:9000` (v4 and v6); the clock is the shm object `<smi>`
+  (`struct ap2_nqptp_smi`), created on first use.
+- **Following**: `T <ip>` adds an ownerless followed registration for the
+  first ip, so the engine follows it like a §5 followed receiver and never
+  serves it our grandmaster. It is released `AP2_NQPTP_STOP_GRACE_NS` after a
+  stop (`E`, or `T` without `B`), since a Mac may also be one of our speakers;
+  `B` re-follows. A client that dies while playing says neither, so its sender
+  is also released `AP2_NQPTP_LOST_NS` after it was last heard.
+  IPv6 senders read "no clock".
+- **Clock domain**: clients read the raw clock, the engine runs on the host
+  clock, so `--clock-offset-ns` is required. `ap2_nqptp_to_client_clock()`
+  converts back, undoing the offset and any `--clock-rate-ppb`.
+  `master_clock_start_time` is the first offset sample of the sender, kept
+  when its grandmaster changes: shairport-sync plays nothing for the first
+  400 ms of a clock. `clock_change_offset` is old − new offset, per client.
+  A sender whose clock stands still (an iPhone, some 30 s into a pause: its
+  Syncs go on with one and the same time) reads "no clock".
+- **Lifecycle**: clients map their object once, so an existing object is
+  reused, never replaced, and is left in place ("no clock") on exit. New
+  objects are renamed into place, never visible before full size.
+- **Exit code 3**: UDP 9000 is taken (a real nqptp).
 
 ## 6. Timing and the start contract
 
