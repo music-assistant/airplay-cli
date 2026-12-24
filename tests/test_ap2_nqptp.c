@@ -395,7 +395,7 @@ static void test_stopped_client_releases_its_sender_after_the_grace(void)
     say(&nq, 13 * NS, name(0), "B");
     assert(refs_of("192.0.2.1") == 1);
 
-    /* Paused: the sender's clock keeps running and stays followed. */
+    /* Paused: the sender stays followed. */
     say(&nq, 14 * NS, name(0), "P");
     ap2_nqptp_tick(&nq, 20 * NS);
     assert(refs_of("192.0.2.1") == 1);
@@ -411,6 +411,38 @@ static void test_stopped_client_releases_its_sender_after_the_grace(void)
 
     /* Playing again follows the same sender again. */
     say(&nq, 30 * NS, name(0), "B");
+    assert(refs_of("192.0.2.1") == 1);
+    assert(read_smi(name(0)).main.master_clock_id == 0x1);
+    ap2_nqptp_close(&nq);
+}
+
+/* shairport-sync killed while playing: no E, and no T when it restarts. */
+static void test_dead_client_releases_its_sender_once_it_is_silent(void)
+{
+    struct ap2_nqptp nq;
+    svc_init(&nq, 0);
+    set_clock("192.0.2.1", 0x1, 0, 0);
+    say(&nq, 10 * NS, name(0), "T 192.0.2.1");
+    say(&nq, 10 * NS, name(0), "B");
+
+    /* A long pause: the sender is still there, its clock not always. */
+    say(&nq, 20 * NS, name(0), "P");
+    uint64_t last = 20 * NS + 2 * AP2_NQPTP_LOST_NS;
+    ap2_nqptp_tick(&nq, last);
+    set_clock("192.0.2.1", 0, 0, 0);
+    ap2_nqptp_tick(&nq, last += 2 * AP2_NQPTP_LOST_NS);
+    assert(refs_of("192.0.2.1") == 1);
+    assert(read_smi(name(0)).main.master_clock_id == 0);
+
+    nclocks = 0;
+    ap2_nqptp_tick(&nq, last + AP2_NQPTP_LOST_NS);
+    assert(refs_of("192.0.2.1") == 1);
+    ap2_nqptp_tick(&nq, last + AP2_NQPTP_LOST_NS + 1);
+    assert(refs_of("192.0.2.1") == 0);
+
+    /* Alive after all: playing on follows the sender again. */
+    set_clock("192.0.2.1", 0x1, 0, 0);
+    say(&nq, last + 2 * AP2_NQPTP_LOST_NS, name(0), "B");
     assert(refs_of("192.0.2.1") == 1);
     assert(read_smi(name(0)).main.master_clock_id == 0x1);
     ap2_nqptp_close(&nq);
@@ -554,6 +586,7 @@ int main(void)
     test_ipv6_sender_reads_no_clock();
     test_clock_change_offset_is_old_minus_new();
     test_stopped_client_releases_its_sender_after_the_grace();
+    test_dead_client_releases_its_sender_once_it_is_silent();
     test_clients_are_isolated();
     test_refused_follow_reads_no_clock();
     test_existing_object_is_reattached_not_replaced();

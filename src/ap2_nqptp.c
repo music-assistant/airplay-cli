@@ -192,7 +192,7 @@ void ap2_nqptp_handle(struct ap2_nqptp *nq, const struct ap2_nqptp_msg *m,
         cl->playing = false;
         cl->stopped_ns = now;
         break;
-    case 'P':   /* the sender's clock keeps running */
+    case 'P':   /* the sender stays followed */
         break;
     }
     client_publish(nq, cl, now);
@@ -211,6 +211,14 @@ void ap2_nqptp_tick(struct ap2_nqptp *nq, uint64_t now)
             client_unfollow(nq, cl);
         }
         client_publish(nq, cl, now);
+        /* A client that died while playing never says E, nor T when it
+         * restarts: its object still exists. Its sender does fall silent. */
+        uint64_t alive_ns = cl->heard_ns > cl->seen_ns ? cl->heard_ns : cl->seen_ns;
+        if (cl->following && cl->playing && now - alive_ns > AP2_NQPTP_LOST_NS) {
+            LOG_INFO("[NQPTP] %s: %s is silent; no longer following it", cl->name,
+                     inet_ntoa(cl->follow));
+            client_unfollow(nq, cl);
+        }
     }
 }
 
@@ -294,7 +302,9 @@ static void client_publish(struct ap2_nqptp *nq, struct ap2_nqptp_client *cl, ui
 {
     struct ap2_nqptp_smi_set s = {0};
     struct ap2_nqptp_clock c;
-    if (cl->following && nq->ops.clock(nq->ops.ud, cl->follow, &c) && c.clock_id) {
+    bool heard = cl->following && nq->ops.clock(nq->ops.ud, cl->follow, &c);
+    if (heard) cl->heard_ns = now;
+    if (heard && c.clock_id) {
         ap2_nqptp_to_client_clock(&c, now, nq->clock_offset_ns, nq->rate_ppb, &s);
         /* the client moves an anchor on the old clock by this */
         if (cl->last_clock_id && cl->last_clock_id != s.master_clock_id) {

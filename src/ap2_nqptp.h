@@ -37,6 +37,7 @@
 #define AP2_NQPTP_MAX_CLIENTS   16
 #define AP2_NQPTP_MSG_MAX       4096
 #define AP2_NQPTP_STOP_GRACE_NS 2250000000ULL     /* E, or T without B -> stop following */
+#define AP2_NQPTP_LOST_NS       300000000000ULL   /* playing, sender silent -> stop following */
 #define AP2_NQPTP_IDLE_REUSE_NS 60000000000ULL    /* idle slot reusable when full */
 
 /* Nanoseconds on the client's raw clock (CLOCK_MONOTONIC_RAW / CLOCK_UPTIME_RAW). */
@@ -70,7 +71,8 @@ struct ap2_nqptp_ops {
     void *ud;
     /* Start/stop following ip; each successful start gets exactly one stop. */
     bool (*follow)(void *ud, struct in_addr ip, bool on);
-    /* The followed clock of ip; false until it has an offset. */
+    /* The followed clock of ip, with clock_id 0 while it has no offset; false
+     * when ip was not heard from lately. */
     bool (*clock)(void *ud, struct in_addr ip, struct ap2_nqptp_clock *out);
 };
 
@@ -117,6 +119,7 @@ struct ap2_nqptp_client {
     bool playing;
     uint64_t stopped_ns;                /* last T or E: the stop grace runs from here */
     uint64_t seen_ns;
+    uint64_t heard_ns;                  /* when its sender was last heard from */
     uint64_t last_clock_id;             /* last non-zero clock published */
     uint64_t last_offset;
     uint64_t change_offset;
