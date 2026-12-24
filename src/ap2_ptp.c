@@ -146,7 +146,10 @@ struct ptp_follow {
     bool have_clock;                /* an Announce named its grandmaster */
     uint64_t clock_id;              /* its grandmasterIdentity (timeline id) */
     struct ap2_ptp_offset offset;   /* local -> its clock */
-    uint64_t lock_ns;               /* local ns of its first offset sample */
+    uint64_t lock_ns;               /* local ns of its first offset sample; 0: none yet */
+    uint64_t sync_origin_ns;        /* its clock's time in the last Sync */
+    uint16_t sync_seq;              /* and that Sync's sequence id */
+    bool stopped;                   /* its clock stands still */
     uint64_t last_ns;               /* local ns of its last Announce/Sync */
     bool pending_sync_valid;        /* two-step Sync awaiting its Follow_Up */
     uint16_t pending_sync_seq;
@@ -791,6 +794,32 @@ static bool ptp_follow_announce(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int
     return true;
 }
 
+/* Lock held. Fold one Sync into a followed clock: origin_ns is the clock's time in
+ * it, corr_ns its correction, rx_ns our time when it arrived, own_clock whether the
+ * peer is its own grandmaster. Returns true when this gave the clock its first offset. */
+static bool ptp_follow_sample(struct ptp_follow *f, uint16_t seq, uint64_t origin_ns,
+                              int64_t corr_ns, uint64_t rx_ns, bool own_clock)
+{
+    bool same_time = origin_ns == f->sync_origin_ns;
+    if (same_time && seq == f->sync_seq) return false;   /* a duplicate */
+    f->sync_origin_ns = origin_ns;
+    f->sync_seq = seq;
+
+    /* A paused iPhone stops its clock, not its Syncs. The filter would take the
+     * time lost that way for late Syncs, so it starts over when the clock runs
+     * again. A peer that relays another grandmaster may repeat a time. */
+    bool had = f->offset.valid;
+    bool was_stopped = f->stopped;
+    f->stopped = same_time && own_clock;
+    if (f->stopped || was_stopped) f->offset.valid = false;
+    ap2_ptp_offset_fold(&f->offset, (int64_t)origin_ns + corr_ns - (int64_t)rx_ns, rx_ns);
+
+    /* Not renewed on a new grandmaster, as in nqptp: shairport-sync plays
+     * nothing for the first 400 ms of a clock. */
+    if (!f->lock_ns) f->lock_ns = rx_ns;
+    return !had;
+}
+
 /* Sync / Follow_Up from a followed receiver: its clock is the master for the
  * stream serving it, so track the local->peer offset from its two-step (or
  * one-step) Sync exactly as the slave path does. Returns true when handled. */
@@ -807,6 +836,9 @@ static bool ptp_follow_sync(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int n,
     struct ptp_follow *f = ptp_follow_slot(ctx, src, false);
     if (!f) { pthread_mutex_unlock(&ctx->lock); return false; }
     bool locked_now = false;
+    uint64_t src_clock = 0;
+    for (int i = 0; i < 8; i++) src_clock = (src_clock << 8) | buf[20 + i];
+    bool own_clock = src_clock == f->clock_id;
     f->last_ns = rx_ns;
     if (!follow_up) {
         if (flags & PTP_FLAG_TWO_STEP) {
@@ -815,20 +847,13 @@ static bool ptp_follow_sync(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int n,
             f->pending_sync_rx_ns = rx_ns;
             f->pending_sync_corr_ns = corr;
         } else {
-            bool had = f->offset.valid;
-            ap2_ptp_offset_fold(&f->offset, (int64_t)t1 + corr - (int64_t)rx_ns, rx_ns);
-            locked_now = !had;
+            locked_now = ptp_follow_sample(f, seq, t1, corr, rx_ns, own_clock);
         }
     } else if (f->pending_sync_valid && f->pending_sync_seq == seq) {
         f->pending_sync_valid = false;
-        bool had = f->offset.valid;
-        ap2_ptp_offset_fold(&f->offset,
-                            (int64_t)t1 + f->pending_sync_corr_ns + corr
-                                - (int64_t)f->pending_sync_rx_ns,
-                            f->pending_sync_rx_ns);
-        locked_now = !had;
+        locked_now = ptp_follow_sample(f, seq, t1, f->pending_sync_corr_ns + corr,
+                                       f->pending_sync_rx_ns, own_clock);
     }
-    if (locked_now) f->lock_ns = rx_ns;
     int64_t off = f->offset.ns;
     uint64_t cid = f->clock_id;
     pthread_mutex_unlock(&ctx->lock);
@@ -859,9 +884,11 @@ bool ap2_ptp_follow_clock(struct ap2_ptp_ctx *ctx, struct in_addr addr, uint64_t
 {
     if (!ctx) return false;
     pthread_mutex_lock(&ctx->lock);
-    bool ok = ptp_follow_lookup(ctx, addr, clock_id, offset_ns, lock_ns);
+    struct ptp_follow *f = ptp_follow_slot(ctx, addr, false);
+    if (f && (!ptp_follow_lookup(ctx, addr, clock_id, offset_ns, lock_ns) || f->stopped))
+        *clock_id = 0;
     pthread_mutex_unlock(&ctx->lock);
-    return ok;
+    return f != NULL;
 }
 
 /* Lock held. Is `addr` a followed receiver? */

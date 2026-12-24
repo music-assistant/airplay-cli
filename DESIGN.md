@@ -352,13 +352,17 @@ too. With `--nqptp-compat` the daemon serves nqptp's client interface itself
   first ip, so the engine follows it like a §5 followed receiver and never
   serves it our grandmaster. It is released `AP2_NQPTP_STOP_GRACE_NS` after a
   stop (`E`, or `T` without `B`), since a Mac may also be one of our speakers;
-  `B` re-follows.
+  `B` re-follows. A client that dies while playing says neither, so its sender
+  is also released `AP2_NQPTP_LOST_NS` after it was last heard.
   IPv6 senders read "no clock".
 - **Clock domain**: clients read the raw clock, the engine runs on the host
   clock, so `--clock-offset-ns` is required. `ap2_nqptp_to_client_clock()`
   converts back, undoing the offset and any `--clock-rate-ppb`.
-  `master_clock_start_time` is the first offset sample of the current
-  grandmaster; `clock_change_offset` is old − new offset, per client.
+  `master_clock_start_time` is the first offset sample of the sender, kept
+  when its grandmaster changes: shairport-sync plays nothing for the first
+  400 ms of a clock. `clock_change_offset` is old − new offset, per client.
+  A sender whose clock stands still (an iPhone, some 30 s into a pause: its
+  Syncs go on with one and the same time) reads "no clock".
 - **Lifecycle**: clients map their object once, so an existing object is
   reused, never replaced, and is left in place ("no clock") on exit. New
   objects are renamed into place, never visible before full size.

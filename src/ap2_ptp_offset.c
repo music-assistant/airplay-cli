@@ -11,12 +11,12 @@
 
 void ap2_ptp_offset_fold(struct ap2_ptp_offset *o, int64_t sample, uint64_t rx_ns)
 {
-    if (!o->valid) {
+    uint64_t elapsed = rx_ns > o->last_rx_ns ? rx_ns - o->last_rx_ns : 0;
+    if (!o->valid || elapsed > AP2_PTP_OFFSET_STEP_TIME_NS) {
         *o = (struct ap2_ptp_offset){
             .valid = true, .ns = sample, .peak_ns = sample, .last_rx_ns = rx_ns };
         return;
     }
-    uint64_t elapsed = rx_ns > o->last_rx_ns ? rx_ns - o->last_rx_ns : 0;
     o->last_rx_ns = rx_ns;
     int64_t below = o->ns - sample;
     if (o->high_since_ns && rx_ns - o->high_since_ns >= AP2_PTP_OFFSET_STEP_TIME_NS)

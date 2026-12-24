@@ -182,8 +182,10 @@ void ap2_ptp_shared_unregister(struct ap2_ptp_ctx *ctx, const char *ip);
 /*
  * The followed clock of addr (a receiver, or an NQPTP client's sender).
  *
- * :param lock_ns: host ns of its first offset sample; reset on a grandmaster change.
- * :returns: false when addr is not followed or has no offset yet.
+ * :param clock_id: its grandmaster, or 0 while it has no offset: nothing synced yet, or
+ *                  the clock stands still (a paused sender).
+ * :param lock_ns: host ns of its first offset sample; kept on a grandmaster change.
+ * :returns: false when addr is not followed or was not heard from in the last minute.
  */
 bool ap2_ptp_follow_clock(struct ap2_ptp_ctx *ctx, struct in_addr addr, uint64_t *clock_id,
                           int64_t *offset_ns, uint64_t *lock_ns);

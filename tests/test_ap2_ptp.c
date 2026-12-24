@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -645,6 +646,126 @@ static void test_daemon_nqptp_serves_shairport_sync(void)
     shm_unlink(NQ_NAME);
 }
 
+/* A phone at 127.0.0.1 playing to shairport-sync, its clock ahead of ours. */
+struct phone {
+    int fd;
+    uint16_t seq;
+    uint64_t grandmaster;
+    int64_t ahead_ns;
+    uint64_t stopped_at;            /* its clock stands still at this time; 0: it runs */
+};
+
+#define PHONE_CLOCK 0xA0A1A2A3A4A5A6A7ULL     /* the identity in receiver_send() */
+#define PHONE_MARGIN_NS 200000000LL           /* a busy machine takes a Sync in late */
+
+/* One Announce, two-step Sync and Follow_Up, as the phone repeats them. */
+static void phone_send(struct phone *p)
+{
+    receiver_send(p->fd, 0xB, p->grandmaster);
+    struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons(engine_port)};
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uint64_t at = p->stopped_at ? p->stopped_at
+                                : host_clock_now_ns() + (uint64_t)p->ahead_ns;
+    uint8_t msg[44] = {0};
+    msg[1] = 2;
+    msg[3] = sizeof(msg);
+    for (int i = 0; i < 8; i++) msg[20 + i] = 0xA0 + i;
+    p->seq++;
+    msg[30] = p->seq >> 8;
+    msg[31] = p->seq & 0xFF;
+    msg[0] = 0x10;                  /* Sync, its time follows */
+    msg[6] = 0x02;
+    assert(sendto(p->fd, msg, sizeof(msg), 0, (struct sockaddr *)&dst, sizeof(dst)) > 0);
+    msg[0] = 0x18;                  /* Follow_Up, with a correction of 90 to 105 us */
+    msg[6] = 0;
+    uint64_t corr = (90000ULL + 1000 * (p->seq % 16)) << 16;
+    for (int i = 0; i < 8; i++) msg[8 + i] = (corr >> (56 - 8 * i)) & 0xFF;
+    uint64_t sec = at / 1000000000ULL;
+    uint32_t ns = (uint32_t)(at % 1000000000ULL);
+    for (int i = 0; i < 6; i++) msg[34 + i] = (sec >> (40 - 8 * i)) & 0xFF;
+    for (int i = 0; i < 4; i++) msg[40 + i] = (ns >> (24 - 8 * i)) & 0xFF;
+    assert(sendto(p->fd, msg, sizeof(msg), 0, (struct sockaddr *)&dst, sizeof(dst)) > 0);
+}
+
+/* Keep the phone sending until shairport-sync reads this clock (0: none). */
+static struct ap2_nqptp_smi_set phone_until(struct phone *p, struct ap2_nqptp_smi *smi,
+                                            uint64_t clock_id)
+{
+    for (int waited = 0; smi->main.master_clock_id != clock_id; waited += 20) {
+        assert(waited < 3000);
+        phone_send(p);
+        usleep(20000);
+    }
+    return smi->main;
+}
+
+static void assert_reads_phone(struct ap2_nqptp_smi_set s, const struct phone *p)
+{
+    int64_t error = (int64_t)s.local_to_master_time_offset - p->ahead_ns;
+    if (llabs(error) >= PHONE_MARGIN_NS) fprintf(stderr, "%lld ns off\n", (long long)error);
+    assert(llabs(error) < PHONE_MARGIN_NS);
+}
+
+/* shairport-sync reads the sender's clock through the daemon: that clock moving
+ * to another grandmaster or standing still during a pause gives it the right time
+ * at once, without the 400 ms it holds back for a clock it has not used before. */
+static void test_daemon_nqptp_tracks_the_senders_clock(void)
+{
+    host_clock_set_offset_ns(0);
+    shm_unlink(NQ_NAME);
+    daemon_nqptp = true;
+    pthread_t t = daemon_start();
+    nqptp_send(NQ_NAME " T 127.0.0.1");
+    nqptp_send(NQ_NAME " B");
+    int fd = -1;
+    for (int waited = 0; fd < 0; waited += 10) {
+        assert(waited < 2000);
+        usleep(10000);
+        fd = shm_open(NQ_NAME, O_RDONLY, 0);
+    }
+    struct ap2_nqptp_smi *smi = mmap(NULL, sizeof(*smi), PROT_READ, MAP_SHARED, fd, 0);
+    assert(smi != MAP_FAILED);
+    close(fd);
+
+    struct phone p = {.fd = socket(AF_INET, SOCK_DGRAM, 0), .grandmaster = PHONE_CLOCK,
+                      .ahead_ns = 7000000000LL};
+    assert(p.fd >= 0);
+    struct ap2_nqptp_smi_set first = phone_until(&p, smi, PHONE_CLOCK);
+    assert_reads_phone(first, &p);
+    assert(first.master_clock_start_time != 0);
+
+    /* A pause: the clock stands still, so it falls behind ours meanwhile. */
+    uint64_t paused_ns = host_clock_now_ns();
+    p.stopped_at = paused_ns + (uint64_t)p.ahead_ns;
+    phone_until(&p, smi, 0);
+    for (int i = 0; i < 20; i++) {
+        phone_send(&p);
+        usleep(20000);
+    }
+    assert(smi->main.master_clock_id == 0);
+    p.ahead_ns -= (int64_t)(host_clock_now_ns() - paused_ns);
+    p.stopped_at = 0;
+    struct ap2_nqptp_smi_set resumed = phone_until(&p, smi, PHONE_CLOCK);
+    assert_reads_phone(resumed, &p);
+    assert(resumed.master_clock_start_time == first.master_clock_start_time);
+    assert(resumed.clock_change_offset == 0);
+
+    /* A HomePod joins and becomes the grandmaster. */
+    p.grandmaster = 0x1122334455667788ULL;
+    p.ahead_ns += 5000000000LL;
+    struct ap2_nqptp_smi_set moved = phone_until(&p, smi, p.grandmaster);
+    assert_reads_phone(moved, &p);
+    assert(moved.master_clock_start_time == first.master_clock_start_time);
+    int64_t change = (int64_t)moved.clock_change_offset;
+    assert(llabs(change + 5000000000LL) < PHONE_MARGIN_NS);
+
+    close(p.fd);
+    daemon_stop(t);
+    daemon_nqptp = false;
+    munmap(smi, sizeof(*smi));
+    shm_unlink(NQ_NAME);
+}
+
 struct named_test { const char *name; void (*fn)(void); };
 
 int main(int argc, char **argv)
@@ -670,6 +791,7 @@ int main(int argc, char **argv)
         {"daemon_nqptp_needs_the_raw_clock", test_daemon_nqptp_needs_the_raw_clock},
         {"daemon_nqptp_port_taken", test_daemon_nqptp_port_taken},
         {"daemon_nqptp_serves_shairport_sync", test_daemon_nqptp_serves_shairport_sync},
+        {"daemon_nqptp_tracks_the_senders_clock", test_daemon_nqptp_tracks_the_senders_clock},
         {"engine_notes_receiver_announcing_own_grandmaster",
          test_engine_notes_receiver_announcing_own_grandmaster},
     };

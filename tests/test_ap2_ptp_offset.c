@@ -124,6 +124,17 @@ static void test_step_back_is_taken_once_it_persists(void)
     assert(o.ns == -1000 * MS);
 }
 
+static void test_step_back_is_taken_at_once_after_a_silence(void)
+{
+    struct ap2_ptp_offset o = {0};
+    uint64_t now = 1000 * MS;
+    run(&o, &now, 10, 0, 0, on_time);
+    /* the clock stood still for 3 s, during which no Sync came */
+    now += 3000 * MS;
+    ap2_ptp_offset_fold(&o, -3000 * MS, now);
+    assert(o.ns == -3000 * MS);
+}
+
 static void test_restart_takes_the_first_sample(void)
 {
     struct ap2_ptp_offset o = {0};
@@ -141,6 +152,7 @@ int main(void)
     test_one_high_outlier_is_ignored();
     test_small_step_back_is_followed_at_the_drift_rate();
     test_step_back_is_taken_once_it_persists();
+    test_step_back_is_taken_at_once_after_a_silence();
     test_restart_takes_the_first_sample();
     printf("test_ap2_ptp_offset: all tests passed\n");
     return 0;

@@ -9,7 +9,8 @@
  * therefore follows the highest samples, as nqptp does: a higher one is taken
  * at once, a lower one only pulls it down as fast as a clock can drift. A real
  * step back shows as samples that all stay far below, and is taken once that
- * has lasted long enough to rule out a stretch of late Syncs.
+ * has lasted long enough to rule out a stretch of late Syncs. After that long
+ * without any Sync the estimate starts over: the clock may have stood still.
  *
  * A sample can also read too high, from a bad correction field, so one more
  * than AP2_PTP_OFFSET_JUMP_NS above the highest level taken so far waits for a
