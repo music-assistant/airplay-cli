@@ -4434,8 +4434,14 @@ bool ap2cl_flush(struct ap2cl_s *p)
     }
     if (p->use_buffered) {
         /* Buffered warm boundary: FLUSHBUFFERED is the protocol-native
-         * discard — the receiver drops its buffer up to the current head and
-         * stops rendering; the next START anchors a fresh rate-1 line. */
+         * discard — the receiver drops its buffer up to the current head; the
+         * next START anchors a fresh rate-1 line. The rate goes to 0 first
+         * because a Sonos that is still rendering plays on for about a second
+         * after the flush and can seat the new line ahead of its anchor. A
+         * refused rate 0 does not keep the flush from going out. */
+        if (p->anchored)
+            ap2_send_setrateanchortime(p, p->rtp_timestamp,
+                                       ap2_ptp_master_now_ns(p->ptp), 0);
         return ap2_send_flushbuffered(p);
     }
     char hdr[64];

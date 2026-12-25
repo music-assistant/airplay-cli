@@ -4455,7 +4455,7 @@ static void test_clock_verified_anchor(void)
     puts("ap2_client clock verified anchor tests passed");
 }
 
-enum { ANCHOR_PEER_MAX_REQUESTS = 5 };
+enum { ANCHOR_PEER_MAX_REQUESTS = 6 };
 
 typedef struct {
     int fd;
@@ -4470,6 +4470,7 @@ typedef struct {
     uint64_t rtp[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t rate[ANCHOR_PEER_MAX_REQUESTS];
     uint64_t anchor_ms[ANCHOR_PEER_MAX_REQUESTS];
+    bool flush[ANCHOR_PEER_MAX_REQUESTS];   /* it was a FLUSHBUFFERED */
     uint64_t flush_until_seq;   /* from the last FLUSHBUFFERED */
 } anchor_peer_t;
 
@@ -4509,6 +4510,7 @@ static void *run_anchor_peer(void *arg)
             if (n <= 0) return NULL;
             fill += (size_t)n;
         }
+        peer->flush[request] = flush;
         if (flush) {
             if (!ap2_bplist_find_uint((uint8_t *)body, (size_t)body_len,
                                       "flushUntilSeq", &peer->flush_until_seq))
@@ -4855,7 +4857,7 @@ static void test_buffered_flush_names_wire_sequence(void)
 {
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    anchor_peer_t peer = {.fd = sockets[1], .requests = 2, .refuse = -1};
+    anchor_peer_t peer = {.fd = sockets[1], .requests = 3, .refuse = -1};
     pthread_t peer_thread;
     assert(pthread_create(
                &peer_thread, NULL, run_anchor_peer, &peer) == 0);
@@ -4893,6 +4895,8 @@ static void test_buffered_flush_names_wire_sequence(void)
                         ((uint32_t)next[2] << 8) | next[3];
 
     assert(ap2cl_flush(client));
+    /* the peer gives up instead of waiting when a request stays out */
+    assert(shutdown(sockets[0], SHUT_WR) == 0);
     assert(pthread_join(peer_thread, NULL) == 0);
     assert(peer.ok);
     assert(peer.flush_until_seq == wire_seq);
@@ -5014,7 +5018,7 @@ static void test_aac_unit_timestamps(void)
     int control[2], data[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, data) == 0);
-    anchor_peer_t peer = {.fd = control[1], .requests = 5, .refuse = -1};
+    anchor_peer_t peer = {.fd = control[1], .requests = 6, .refuse = -1};
     pthread_t peer_thread;
     assert(pthread_create(&peer_thread, NULL, run_anchor_peer, &peer) == 0);
 
@@ -5048,7 +5052,7 @@ static void test_aac_unit_timestamps(void)
     assert(ap2cl_resume(client, 0, NULL) == AP2_COMMIT_OK);
     assert(pthread_join(peer_thread, NULL) == 0);
     assert(peer.ok);
-    uint32_t restart = (uint32_t)peer.rtp[4];
+    uint32_t restart = (uint32_t)peer.rtp[5];
     assert((int32_t)(restart - head) >= 4410);
     count = send_aac_chunks(client, data[1], 20, rtp, MAX);
     assert(count == 20 * 352 / UNIT - 1);
@@ -5061,6 +5065,56 @@ static void test_aac_unit_timestamps(void)
         assert(close(control[i]) == 0 && close(data[i]) == 0);
     assert(ap2cl_destroy(client));
     puts("ap2_client AAC unit timestamp tests passed");
+}
+
+/* A buffered flush stops an anchored receiver with a rate-0 anchor before it
+ * discards the audio, and discards it also when the rate 0 is refused. Nothing
+ * is anchored after that: another flush is only the discard, and the next
+ * start sends a rate-1 anchor. */
+static void test_buffered_flush_stops_playback_first(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    anchor_peer_t peer = {.fd = sockets[1], .requests = 5, .refuse = 1};
+    pthread_t peer_thread;
+    assert(pthread_create(
+               &peer_thread, NULL, run_anchor_peer, &peer) == 0);
+
+    ap2_device_info_t device = {
+        .name = "buffered flush order test",
+        .address = "127.0.0.1",
+        .port = 7000,
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_set_splice(client, false);
+    ap2cl_test_set_use_buffered(client, true);
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+
+    assert(ap2cl_start(client, 0, NULL) == AP2_COMMIT_OK);
+    assert(ap2cl_flush(client));
+    assert(ap2cl_flush(client));
+    assert(ap2cl_resume(client, 0, NULL) == AP2_COMMIT_OK);
+    assert(shutdown(sockets[0], SHUT_WR) == 0);
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.ok);
+    assert(!peer.flush[0] && peer.rate[0] == 1);
+    assert(!peer.flush[1] && peer.rate[1] == 0);
+    assert(peer.flush[2] && peer.flush[3]);
+    assert(!peer.flush[4] && peer.rate[4] == 1);
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    puts("ap2_client buffered flush order tests passed");
 }
 
 /* Readiness reported from connect, so a caller can plan a join anchor the
@@ -5757,6 +5811,7 @@ int main(int argc, char **argv)
     test_buffered_flush_names_wire_sequence();
     test_aac_codec_choice();
     test_aac_unit_timestamps();
+    test_buffered_flush_stops_playback_first();
     test_clock_readiness_report();
     test_clock_readiness_from_aged_snapshot();
     test_clock_stall_detection();
