@@ -130,12 +130,47 @@ static void test_jump_drops_what_was_held(void)
     aac_enc_destroy(fresh);
 }
 
+/* 24-bit samples carry the 16-bit ones in their top bytes: the same audio
+ * gives the same units, and the low byte counts. */
+static void test_24_bit_samples(void)
+{
+    for (int low = 0; low < 2; low++) {
+        struct aac_enc *enc16 = aac_enc_create(44100, 16);
+        struct aac_enc *enc24 = aac_enc_create(44100, 24);
+        assert(enc16 && enc24);
+        uint32_t seed = 7, rtp = 0;
+        long differing = 0;
+        for (int i = 0; i < 40; i++, rtp += CHUNK) {
+            uint8_t s16[CHUNK * 4], s24[CHUNK * 6];
+            fill_pcm(s16, CHUNK, 16, &seed);
+            for (int j = 0; j < CHUNK * 2; j++) {
+                s24[j * 3] = low ? (uint8_t)(j * 31) : 0;
+                memcpy(s24 + j * 3 + 1, s16 + j * 2, 2);
+            }
+            unit_t a = {0}, b = {0};
+            assert(aac_enc_encode(enc16, s16, CHUNK, rtp, &a.data, &a.size,
+                                  &a.rtp));
+            assert(aac_enc_encode(enc24, s24, CHUNK, rtp, &b.data, &b.size,
+                                  &b.rtp));
+            if (a.size != b.size || (a.size && memcmp(a.data, b.data,
+                                                      (size_t)a.size)))
+                differing++;
+            free(a.data);
+            free(b.data);
+        }
+        assert(low ? differing > 0 : differing == 0);
+        aac_enc_destroy(enc16);
+        aac_enc_destroy(enc24);
+    }
+}
+
 int main(void)
 {
     test_unit_timestamps(44100, 16);
     test_unit_timestamps(44100, 24);
     test_unit_timestamps(48000, 16);
     test_unit_timestamps(48000, 24);
+    test_24_bit_samples();
     test_tail_brings_out_everything();
     test_jump_drops_what_was_held();
     puts("aac_enc tests passed");
