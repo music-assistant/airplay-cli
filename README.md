@@ -51,6 +51,9 @@ Protocol and architecture detail lives in `DESIGN.md`; open work in `TODO.md`.
   the device's mDNS TXT records.
 - **Hi-res audio**: 24-bit ALAC (44.1 kHz and 48 kHz) on the native realtime
   stream.
+- **AAC for weak Wi-Fi** (`--codec aac`): AAC-LC at 256 kbit/s, about a quarter
+  of what lossless takes, on the buffered stream of the receivers that play it.
+  Lossless ALAC is the default.
 - **Commanded group starts**: on every protocol, `START_UNIX_MS` schedules the
   first sample to be audible at an exact wall-clock instant, so every member of
   a sync group is handed the same instant and aligns by construction.
@@ -251,6 +254,7 @@ cliairplay [options] --cmdpipe <path> <host_ip>
 | `--ptp` | Force PTP grandmaster timing (binds UDP 319/320, needs privilege). Default: auto by the SupportsPTP feature bit. |
 | `--timing <auto\|ptp\|ntp>` | Session timing. `auto` (default) follows the SupportsPTP bit (or `--ptp`); `ntp` forces the NTP responder — the escape for receivers that advertise PTP but never answer a clock probe (e.g. AirPlay-2 video-class TVs). An NTP-timed route never selects the buffered stream. |
 | `--buffered` | Force the buffered stream (type 103, RTP over TCP + PTP anchor) on a native PTP route. Default: auto by the SupportsBufferedAudio feature bit, except on Apple receivers and an in-code deny-list of measured-hostile models. `CLIAIRPLAY_BUFFERED=0\|1` outranks both — kill switch / fleet A/B lever. |
+| `--codec <alac\|aac>` | Codec of a native stream: lossless ALAC (default), or AAC-LC at 256 kbit/s for weak Wi-Fi. AAC goes over the buffered stream, also on a HomePod, which otherwise gets the realtime one. A receiver that cannot be sent AAC (DESIGN.md §7) gets the ALAC stream it would have had; the `capabilities` status line tells which one it became. |
 | `--ptp-shared` | Prefer the shared PTP daemon clock (multi-room): attach the daemon's shm instead of running an engine; fall back to the in-process engine when no daemon is live. Picks the clock *source*, not the timing mode — pair it with `--ptp` or a `--txt` advertising SupportsPTP. |
 | `CLIAIRPLAY_PTP_FOLLOW=0\|1` (env) | Override for following a receiver's **own** PTP clock instead of serving it ours. Default: every receiver is served our grandmaster, so a sync group stays on one timeline; a followed receiver plays at its own clock's rate and slowly drifts out of its group. Only a HomePod or HomeView on OS 27+ (`model=AudioAccessory*` or `HomeAccessory*`, `osvers`>=27) that leaves our clock unanswered for 5 s is switched to its own clock mid-session, because it would stay silent otherwise; the log then names its model and OS version. `0` never follows (kill switch, no fallback either), `1` follows every receiver from connect. Per receiver: the engine (or the `--ptp-daemon`) stays grandmaster for the other peers, so mixed multi-room keeps working. |
 
@@ -433,6 +437,10 @@ make test STATIC=1
 Requires the libraop submodule with pre-built static libraries (OpenSSL,
 libcodecs, libmdns).
 
+The first build also fetches FFmpeg at the commit pinned in the `Makefile` and
+builds its AAC encoder, nothing else of it: about half a minute, once per
+platform. The result stays in `build/ffmpeg/`, which `make clean` leaves alone.
+
 ## Platforms and CI
 
 CI (`.github/workflows/build.yml`) cross-builds four targets on every push —
@@ -489,6 +497,7 @@ src/ap2_ptp.c         NTP responder + PTP engine (gPTP dialect, BMCA,
                       hold-grandmaster, unicast grants) + daemon loop
 src/ap2_ptp_shm.c     Shared PTP clock: POSIX shm double-buffer + control channel
 src/alac_ext.cpp      ALAC encoder override with proper 24-bit support
+src/aac_enc.c         AAC-LC encoder for --codec aac, on FFmpeg's native encoder
 libraop/              Upstream philippe44/libraop (RAOP protocol + crypto)
 ```
 
@@ -508,6 +517,7 @@ inspired this unified RAOP + AirPlay 2 binary.
   `cliairplay` entry point derives from libraop's `cliraop` tool (© Philippe44;
   the original RAOP work © 2004 Shiro Ninomiya).
 - **Apple Lossless (ALAC)** — audio codec, via libraop's bundled encoder.
+- **[FFmpeg](https://ffmpeg.org)** — its native AAC-LC encoder.
 
 **Referenced** for the AirPlay 2 / HAP / MediaRemote work — studied for wire
 formats and receiver behaviour to build our own implementation; no source was
