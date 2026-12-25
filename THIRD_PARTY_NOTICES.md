@@ -22,6 +22,7 @@ distributed under the GNU General Public License, version 3 — see
 | dmap-parser | `libraop/dmap-parser/` | 2011–2013 Matt Stevens | MIT |
 | crosstools | `libraop/crosstools/src/` | 2022 philippe44 | MIT |
 | mdnssd (mdnssd-min) | `libraop/libmdns/mdnssd/` | 2013–2014 Marc Juul Christoffersen; modifications philippe44 | GPL-3.0 |
+| FFmpeg (libavcodec's AAC encoder, libavutil) | fetched by the `Makefile` at a pinned commit | 2000–2026 the FFmpeg developers | LGPL-2.1-or-later (see note) |
 | OpenSSL 1.1.1u | `libraop/libopenssl/` | The OpenSSL Project; Eric A. Young; Tim J. Hudson | OpenSSL + SSLeay dual license |
 
 `STATIC=1` builds (all released binaries) bundle the OpenSSL listed above;
@@ -38,6 +39,13 @@ and this project treats them accordingly. `pairing.cpp` and `bplist.cpp` are
 philippe44's own work and fall under his MIT license, like his sibling
 libraries (crosstools, libmdns, libcodecs).
 
+### Note on FFmpeg
+
+FFmpeg is configured without its GPL and nonfree parts and built, unmodified,
+with only its native AAC encoder. That code stays under the GNU Lesser General
+Public License, version 2.1 or later. To rebuild `cliairplay` with a modified
+FFmpeg, change the commit the `Makefile` fetches.
+
 ## In the source tree but not in the binaries
 
 The `libraop` submodule tree also vendors components that `cliairplay` never
@@ -53,7 +61,10 @@ Their license files remain in the submodule tree next to their sources.
 The corresponding source for every release is this repository at the release
 tag, together with the `libraop` submodule at the commit pinned by that tag.
 The build applies the patches in `patches/` to the libraop sources it compiles;
-each patch describes what it changes.
+each patch describes what it changes. FFmpeg's source is the unmodified upstream
+commit `FFMPEG_SHA` of the `Makefile` at that tag, from
+<https://github.com/FFmpeg/FFmpeg>; the `Makefile` also holds the configuration
+it is built with.
 GitHub's auto-generated source archives do not include submodule contents;
 use `git clone --recursive` at the release tag to obtain the complete
 corresponding source.
@@ -66,6 +77,10 @@ The full text of the GNU General Public License, version 3, is in
 [LICENSE](LICENSE). The raop_play-lineage files and `aes.c` were received
 under "GPL version 2 or (at your option) any later version" and are conveyed
 here, as that grant permits, under version 3. mdnssd is GPL-3.0.
+
+### GNU Lesser General Public License (FFmpeg)
+
+The full text of version 2.1 is in [LICENSE-LGPL-2.1](LICENSE-LGPL-2.1).
 
 ### MIT License (crosstools, libmdns, libcodecs wrappers, libraop utilities — philippe44)
 

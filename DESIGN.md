@@ -118,8 +118,8 @@ Connect sequence (`ap2_native_connect()`):
    with an empty body, before the stream SETUP; this matches the order used
    by Apple senders and owntone, and some third-party receivers render
    silence without it (§11). The stream SETUP is a `streams` array entry:
-   `type` 96, `audioFormat` (§7), `ct=2` (ALAC), `spf=352`, `shk` (the
-   32-byte audio key), our `controlPort` and `dataPort`,
+   `type` 96, `audioFormat` (§7), `ct=2` (ALAC; 4 is AAC), `spf=352` (1024
+   for AAC), `shk` (the 32-byte audio key), our `controlPort` and `dataPort`,
    `latencyMin`/`latencyMax`. The response is parsed **by key** with a real
    binary-plist reader (`ap2_bplist`) — receivers typically serialize
    `controlPort` before `dataPort`, so positional parsing would send audio to
@@ -809,7 +809,8 @@ refused.
 
 ## 7. Audio wire formats
 
-All AirPlay 2 audio is ALAC, 352 frames per chunk. `audioFormat` codes:
+AirPlay 2 audio is ALAC, 352 frames per packet, unless the caller asks for
+AAC-LC (below), 1024 frames per packet. `audioFormat` codes:
 
 | Code | Format |
 |---|---|
@@ -817,10 +818,41 @@ All AirPlay 2 audio is ALAC, 352 frames per chunk. `audioFormat` codes:
 | 0x100000 | ALAC 48000/16/2 |
 | 0x80000 | ALAC 44100/24/2 |
 | 0x200000 | ALAC 48000/24/2 |
+| 0x400000 | AAC-LC 44100/2 |
+| 0x800000 | AAC-LC 48000/2 |
 
 24-bit input arrives as s32le and is truncated to packed s24 for the encoder
 (`alac_ext.cpp` replaces libcodecs' encoder, whose 24-bit path is broken).
 Hi-res rides the realtime stream.
+
+**AAC-LC** (`--codec aac`, 256 kbit/s, raw access units without ADTS headers)
+exists on the buffered stream (§9) only. A receiver is sent it when all of this
+holds, and gets its ALAC stream otherwise:
+
+- the session is stereo and native, with PTP timing;
+- the `bufferStream` table in its `/info` lists AAC-LC at the session's rate;
+- it qualifies for the buffered stream (§9), or is a HomePod
+  (`AudioAccessory*`): those play AAC on it while their ALAC goes realtime. An
+  Apple TV lists AAC there as well, but accepts the stream and stays silent.
+
+`aac_enc.c` wraps FFmpeg's native encoder. It sits behind the mixing, so the
+audio loop, announcements and pacing keep working in 352-frame chunks of PCM
+and only the packets are 1024 frames long. The encoder's delay is one packet
+(1024 frames), taken off in the RTP timestamp: a packet is stamped with the
+audio it decodes to, so AAC and ALAC members of a group sound together. The
+first packet of a stream is therefore stamped one packet before the anchor;
+it primes the decoder. The encoder overlaps neighbouring packets, so it starts
+afresh at every jump of the RTP head (every re-anchor makes one): nothing from
+before a cut is left to come out after it. A held pause makes no jump and
+continues the stream. At the end of the input the audio loop adds 70 ms of
+silence, which brings the last of the audio out of the encoder.
+
+It is for a link that is too slow for ALAC: measured on a HomePod and a Sonos
+Port, ALAC of about 1 Mbit/s breaks up from 900 kbit/s down while AAC still
+plays at 320. Random packet loss alone is no reason to pick it on a HomePod,
+whose realtime ALAC stream recovers lost packets better than TCP does. AAC
+packets are so few that TCP repairs repeated loss by timeout, so on Linux the
+data connection sets `TCP_THIN_LINEAR_TIMEOUTS` to keep those from doubling.
 
 **Realtime (type 96) packet**:
 `[12B RTP header][ALAC ciphertext][16B Poly1305 tag][8B trailing nonce]` over
@@ -830,7 +862,8 @@ AAD = RTP header bytes 4..11 (timestamp + SSRC); the trailing 8 bytes are the
 low nonce bytes so the receiver reconstructs it. SSRC is 0 for PTP sessions
 (the stream is keyed by the PTP clock identity) and the `streamConnectionID`
 for NTP sessions. Buffered (type 103) PTP streams instead carry the
-`audioFormat` bit index in the SSRC's top byte (ALAC 48k/24-bit = `0x15000000`).
+`audioFormat` bit index in the SSRC's top byte (ALAC 48k/24-bit = `0x15000000`,
+AAC-LC 44.1k = `0x16000000`).
 
 **RAOP**: compressed ALAC by default; uncompressed when the device's `cn`
 field lacks ALAC or `--raw` is given. Optional RSA-AES payload encryption
@@ -1593,20 +1626,23 @@ goes to stderr precisely so the credentials line stays clean.
 **Route and capabilities.**
 
 ```
-[STATUS] route protocol=<raop|airplay2> flow=<legacy|native|raop-compat> timing=<ptp|ntp> buffered=0
-[STATUS] capabilities requested=0x<hex> realtime_formats=0x<hex> realtime_known=<0|1> buffered_formats=0x<hex> buffered_known=<0|1>
+[STATUS] route protocol=<raop|airplay2> flow=<legacy|native|raop-compat> timing=<ptp|ntp> buffered=<0|1>
+[STATUS] capabilities requested=0x<hex> realtime_formats=0x<hex> realtime_known=<0|1> buffered_formats=0x<hex> buffered_known=<0|1> aac_formats=0x<hex>
 ```
 
 `route` reports the resolved route (§2) before the first connect attempt, so it
 describes a session that then fails to connect just as well as one that
 succeeds, and its `timing=` is route intent rather than effective timing — a
 PTP session that falls back to the NTP responder still reports `timing=ptp`
-while `[STATUS] clock_ready` reports `mode=ntp`. `buffered=0` is a constant,
-kept so the line's shape does not change (§9). `capabilities` carries the
-selected `audioFormat` and the device's advertised format tables (§7); a
+while `[STATUS] clock_ready` reports `mode=ntp`. `buffered=1` means the route
+resolved to the buffered stream (§9). `capabilities` carries the session's
+`audioFormat` and the device's advertised format tables (§7); a
 `*_known=0` means the device published no such table, and `requested=0x0` on
 the RAOP-compat flow, which never reads `/info`. Both tables are evidence, not
-proof — hardware understates and overstates them (§11).
+proof — hardware understates and overstates them (§11). `aac_formats` is what
+`--codec aac` can send this receiver (§7), whether it was asked for or not; 0
+means it would get ALAC. When `requested` is an AAC-LC code the session runs on
+the buffered stream, whatever `route` said before the connect.
 
 **MediaRemote paths.** `[STATUS] mrp path=command status=<http>` is the
 `POST /command` status, edge-triggered: it prints only when the status changes

@@ -71,6 +71,8 @@ bool ap2cl_test_send_first_sync(struct ap2cl_s *p);
 void ap2cl_test_set_use_buffered(struct ap2cl_s *p, bool enable);
 void ap2cl_test_set_buffered_sock(struct ap2cl_s *p, int fd);
 void ap2cl_test_buffered_rtp_header(struct ap2cl_s *p, uint8_t hdr[12]);
+void ap2cl_test_settle_codec(struct ap2cl_s *p, uint64_t buffered_formats);
+void ap2cl_test_set_audio_key(struct ap2cl_s *p, bool enable);
 void ap2cl_test_set_apple_model(struct ap2cl_s *p, bool apple);
 bool ap2cl_test_apple_model_default(const char *txt, const char *am);
 char *ap2cl_test_txt_from_dns(const uint8_t *blob, size_t len);
@@ -4453,7 +4455,7 @@ static void test_clock_verified_anchor(void)
     puts("ap2_client clock verified anchor tests passed");
 }
 
-enum { ANCHOR_PEER_MAX_REQUESTS = 4 };
+enum { ANCHOR_PEER_MAX_REQUESTS = 5 };
 
 typedef struct {
     int fd;
@@ -4900,6 +4902,165 @@ static void test_buffered_flush_names_wire_sequence(void)
     assert(close(sockets[1]) == 0);
     assert(ap2cl_destroy(client));
     puts("ap2_client buffered flush wire sequence tests passed");
+}
+
+/* AAC goes only to a receiver that lists it for its buffered stream and is
+ * known to play it; any other session keeps the ALAC stream it had. */
+static void test_aac_codec_choice(void)
+{
+    enum { AAC_44 = 1 << 22, AAC_48 = 1 << 23, ALAC_44 = 1 << 18, ALAC_48 = 1 << 20 };
+    /* features: SupportsBufferedAudio (bit 40) + SupportsPTP (bit 41) */
+    const char *homepod = "model=AudioAccessory5,1 features=0x0,0x300";
+    const char *sonos = "model=Port features=0x0,0x300";
+    const char *apple_tv = "model=AppleTV14,1 features=0x0,0x300";
+    const char *realtime_only = "model=Port features=0x0,0x200";
+    const uint64_t both = AAC_44 | AAC_48;
+    const struct {
+        const char *txt;
+        bool requested;
+        bool ptp;
+        const char *env;      /* CLIAIRPLAY_BUFFERED */
+        int sample_rate;
+        int channels;
+        uint64_t listed;      /* bufferStream table, 0 = none in /info */
+        uint64_t sent;        /* the audioFormat the session settles on */
+        uint64_t available;
+    } cases[] = {
+        {homepod, true, true, NULL, 44100, 2, both | ALAC_44, AAC_44, both},
+        {homepod, true, true, NULL, 48000, 2, both | ALAC_44, AAC_48, both},
+        {sonos, true, true, NULL, 44100, 2, both | ALAC_44, AAC_44, both},
+        /* not asked for: reported, not sent */
+        {homepod, false, true, NULL, 44100, 2, both, ALAC_44, both},
+        {apple_tv, true, true, NULL, 44100, 2, both, ALAC_44, 0},
+        {realtime_only, true, true, NULL, 44100, 2, both, ALAC_44, 0},
+        {homepod, true, false, NULL, 44100, 2, both, ALAC_44, 0},
+        {homepod, true, true, "0", 44100, 2, both, ALAC_44, 0},
+        {homepod, true, true, NULL, 48000, 2, AAC_44, ALAC_48, AAC_44},
+        {homepod, true, true, NULL, 44100, 2, ALAC_44, ALAC_44, 0},
+        {homepod, true, true, NULL, 44100, 2, 0, ALAC_44, 0},
+        {homepod, true, true, NULL, 44100, 1, both, ALAC_44, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ap2_device_info_t device = {
+            .name = "codec test",
+            .address = "127.0.0.1",
+            .port = 7000,
+            .txt_records = (char *)cases[i].txt,
+        };
+        ap2_audio_format_t format = {
+            .sample_rate = cases[i].sample_rate,
+            .bit_depth = 16,
+            .channels = cases[i].channels,
+        };
+        struct ap2cl_s *client = ap2cl_create(
+            &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+        assert(client);
+        ap2cl_force_native(client);
+        ap2cl_test_set_splice(client, true);
+        ap2cl_test_set_use_ptp(client, cases[i].ptp);
+        ap2cl_set_aac(client, cases[i].requested);
+        if (cases[i].env) setenv("CLIAIRPLAY_BUFFERED", cases[i].env, 1);
+        ap2cl_test_settle_codec(client, cases[i].listed);
+        unsetenv("CLIAIRPLAY_BUFFERED");
+
+        ap2_format_capabilities_t caps;
+        ap2cl_format_capabilities(client, &caps);
+        assert(caps.requested == cases[i].sent);
+        assert(caps.aac_formats == cases[i].available);
+        assert(caps.buffered_formats == cases[i].listed);
+        /* AAC leaves the splice timeline for the buffered stream, whose SSRC
+         * names the format; ALAC stays on the timeline it had. */
+        bool aac = cases[i].sent & both;
+        assert((ap2cl_warm_lead_ms(client) == 0) == aac);
+        assert((ap2cl_encoder_tail_frames(client) > 0) == aac);
+        uint8_t header[12];
+        ap2cl_test_buffered_rtp_header(client, header);
+        if (aac) assert(header[8] == (cases[i].sent == AAC_44 ? 22 : 23));
+        assert(ap2cl_destroy(client));
+    }
+    puts("ap2_client AAC codec choice tests passed");
+}
+
+/* Send chunks of audio and read the packets they complete from the receiver's
+ * end of the data connection. Returns how many there were. */
+static int send_aac_chunks(struct ap2cl_s *client, int fd, int chunks,
+                           uint32_t rtp[], int max)
+{
+    static uint8_t pcm[352 * 4];
+    for (size_t i = 0; i < sizeof(pcm); i++) pcm[i] = (uint8_t)(i * 37 % 61);
+    ap2cl_test_set_audio_key(client, true);
+    for (int i = 0; i < chunks; i++)
+        assert(ap2cl_send_chunk(client, pcm, 352) == AP2_SEND_SENT);
+    ap2cl_test_set_audio_key(client, false);
+    int count = 0;
+    uint8_t prefix[2];
+    while (recv(fd, prefix, 2, MSG_DONTWAIT) == 2) {
+        uint8_t packet[4096];
+        size_t len = ((size_t)prefix[0] << 8 | prefix[1]) - 2;
+        assert(len > 12 && len <= sizeof(packet) && count < max);
+        assert(read(fd, packet, len) == (ssize_t)len);
+        rtp[count++] = (uint32_t)packet[4] << 24 | (uint32_t)packet[5] << 16 |
+                       (uint32_t)packet[6] << 8 | packet[7];
+    }
+    return count;
+}
+
+/* AAC packets are stamped with the audio they decode to. A held pause keeps
+ * the sequence going; a flush starts a new one at the new anchor, with
+ * nothing in it from before the cut. */
+static void test_aac_unit_timestamps(void)
+{
+    enum { UNIT = 1024, MAX = 16 };
+    int control[2], data[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, control) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, data) == 0);
+    anchor_peer_t peer = {.fd = control[1], .requests = 5, .refuse = -1};
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_anchor_peer, &peer) == 0);
+
+    struct ap2cl_s *client = anchor_test_client(control[0]);
+    ap2cl_test_set_splice(client, false);
+    ap2cl_test_set_use_ptp(client, true);
+    ap2cl_set_aac(client, true);
+    setenv("CLIAIRPLAY_BUFFERED", "1", 1);
+    ap2cl_test_settle_codec(client, 1 << 22);
+    unsetenv("CLIAIRPLAY_BUFFERED");
+    ap2cl_test_set_use_ptp(client, false);
+
+    uint32_t rtp[MAX];
+    assert(ap2cl_start(client, 0, NULL) == AP2_COMMIT_OK);
+    ap2cl_test_set_buffered_sock(client, data[0]);
+    int count = send_aac_chunks(client, data[1], 20, rtp, MAX);
+    assert(count == 20 * 352 / UNIT - 1);
+    uint32_t start = (uint32_t)peer.rtp[0];
+    for (int i = 0; i < count; i++)
+        assert(rtp[i] == start + (uint32_t)((i - 1) * UNIT));
+    uint32_t last = rtp[count - 1];
+
+    ap2cl_pause(client);
+    ap2cl_play(client);
+    count = send_aac_chunks(client, data[1], 10, rtp, MAX);
+    assert(count > 0 && rtp[0] == last + UNIT);
+    uint32_t head = ap2cl_test_rtp_timestamp(client);
+    assert(head == start + 30 * 352);
+
+    assert(ap2cl_flush(client));
+    assert(ap2cl_resume(client, 0, NULL) == AP2_COMMIT_OK);
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer.ok);
+    uint32_t restart = (uint32_t)peer.rtp[4];
+    assert((int32_t)(restart - head) >= 4410);
+    count = send_aac_chunks(client, data[1], 20, rtp, MAX);
+    assert(count == 20 * 352 / UNIT - 1);
+    for (int i = 0; i < count; i++)
+        assert(rtp[i] == restart + (uint32_t)((i - 1) * UNIT));
+
+    ap2cl_test_set_buffered_sock(client, -1);
+    ap2cl_test_detach_rtsp_socket(client);
+    for (int i = 0; i < 2; i++)
+        assert(close(control[i]) == 0 && close(data[i]) == 0);
+    assert(ap2cl_destroy(client));
+    puts("ap2_client AAC unit timestamp tests passed");
 }
 
 /* Readiness reported from connect, so a caller can plan a join anchor the
@@ -5594,6 +5755,8 @@ int main(int argc, char **argv)
     test_buffered_anchor_retry_lead();
     test_buffered_resume_anchor_retry_keeps_held_frame();
     test_buffered_flush_names_wire_sequence();
+    test_aac_codec_choice();
+    test_aac_unit_timestamps();
     test_clock_readiness_report();
     test_clock_readiness_from_aged_snapshot();
     test_clock_stall_detection();

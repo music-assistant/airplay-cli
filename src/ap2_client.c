@@ -60,6 +60,7 @@
 #include "raop_session.h"
 #include "raop_rtsp.h"
 #include "ap2_timeline.h"
+#include "aac_enc.h"
 
 extern log_level *loglevel;
 
@@ -71,6 +72,8 @@ extern log_level *loglevel;
 #define AP2_FMT_ALAC_44100_24_2 (1ULL << 19)
 #define AP2_FMT_ALAC_48000_16_2 (1ULL << 20)
 #define AP2_FMT_ALAC_48000_24_2 (1ULL << 21)
+#define AP2_FMT_AAC_LC_44100_2  (1ULL << 22)
+#define AP2_FMT_AAC_LC_48000_2  (1ULL << 23)
 #define AP2_RTSP_SETUP_TIMEOUT_MS    8000
 #define AP2_RTSP_CONTROL_TIMEOUT_MS  2000
 #define AP2_RTSP_FEEDBACK_TIMEOUT_MS 2000
@@ -336,6 +339,7 @@ struct ap2cl_s {
     struct sockaddr_in data_addr;
     struct sockaddr_in ctrl_addr;
     struct alac_codec_s *alac;    /* ALAC encoder for native flow */
+    struct aac_enc *aac;          /* set when the session sends AAC-LC instead */
     uint8_t audio_key[32];        /* ChaCha20 key for audio encryption */
     uint16_t seq_number;
     uint32_t rtp_timestamp;
@@ -427,6 +431,8 @@ struct ap2cl_s {
      * window and a stalled receiver read can never block the audio loop for
      * long (the unwritten tail of a frame is stashed and retried). */
     bool buffered_requested;    /* --buffered given */
+    bool aac_requested;         /* --codec aac given */
+    uint64_t aac_formats;       /* AAC-LC formats this receiver can be sent */
     bool use_buffered;          /* resolved: buffered active (needs PTP) */
     int buffered_sock;          /* TCP connection to the receiver's dataPort */
     bool anchored;              /* a rate-1 SETRATEANCHORTIME is in force */
@@ -1672,15 +1678,14 @@ static uint64_t ap2_audio_format_code(const ap2_audio_format_t *format)
  * Buffered PTP audio carries the format's bit index in the top byte, which
  * receivers such as Shairport Sync use to select their decoder. */
 static uint32_t ap2_rtp_ssrc(bool ptp, bool buffered, uint32_t session_id,
-                             const ap2_audio_format_t *format)
+                             uint64_t audio_format)
 {
     if (!ptp)
         return session_id;
     if (!buffered)
         return 0;
-    uint64_t code = ap2_audio_format_code(format);
     uint32_t bit = 0;
-    while (code >>= 1)
+    while (audio_format >>= 1)
         bit++;
     return bit << 24;
 }
@@ -2011,6 +2016,44 @@ static bool ap2_native_get_info(struct ap2cl_s *p)
     return true;
 }
 
+/* The AAC-LC formats the receiver can be sent (audioFormat bits), 0 for none.
+ * AAC-LC exists on the buffered stream only, so the receiver has to list it
+ * there and qualify for that stream. HomePods do for AAC-LC, unlike for ALAC.
+ * An Apple TV lists it as well, but accepts the stream and stays silent. */
+static uint64_t ap2_aac_formats(const struct ap2cl_s *p)
+{
+    const char *txt = p->device.txt_records;
+    ap2_route_t route = {.native = true, .ptp = p->use_ptp};
+    bool homepod = ap2_model_prefix(txt, p->am, "AudioAccessory");
+    if (p->format.channels != 2 || !p->buffered_formats_known ||
+        !ap2_buffered_route(&route, txt, p->am, homepod))
+        return 0;
+    return p->buffered_formats &
+           (AP2_FMT_AAC_LC_44100_2 | AP2_FMT_AAC_LC_48000_2);
+}
+
+/* Settle on AAC-LC when it was asked for and the receiver can be sent it; the
+ * session otherwise keeps the ALAC stream its route resolved to. */
+static void ap2_settle_codec(struct ap2cl_s *p)
+{
+    uint64_t format = p->format.sample_rate >= 48000 ? AP2_FMT_AAC_LC_48000_2
+                                                     : AP2_FMT_AAC_LC_44100_2;
+    p->aac_formats = ap2_aac_formats(p);
+    if (!p->aac_requested) return;
+    /* chunks arrive as s16 or packed s24, whatever the exact depth asked for */
+    if (p->aac_formats & format)
+        p->aac = aac_enc_create(p->format.sample_rate,
+                                p->format.bit_depth > 16 ? 24 : 16);
+    if (!p->aac) {
+        LOG_WARN("[AP2] AAC is not available on this receiver; sending ALAC");
+        return;
+    }
+    LOG_INFO("[AP2] Sending AAC-LC on the buffered stream");
+    p->audio_format = format;
+    p->buffered_requested = true;
+    p->splice_timeline = false;
+}
+
 /* Start the next pairing attempt from a clean connection: a receiver that
  * rejected one pairing leg leaves its state machine wedged on that socket. */
 static bool ap2_native_reset_connection(struct ap2cl_s *p)
@@ -2306,6 +2349,8 @@ static bool ap2_native_connect(struct ap2cl_s *p)
         timing_port = ap2_ptp_get_timing_port(p->ptp);
     }
 
+    ap2_settle_codec(p);
+
     /* Buffered (type 103) schedules playback entirely by SETRATEANCHORTIME
      * against the PTP timeline, so it is only viable with an active
      * grandmaster; fall back to realtime otherwise — and give that realtime
@@ -2401,7 +2446,7 @@ static bool ap2_native_connect(struct ap2cl_s *p)
      * receiver uses shk to decrypt the RTP payloads. */
     memcpy(p->audio_key, ap2_hap_get_shared_secret(p->hap), 32);
     p->ssrc = ap2_rtp_ssrc(p->use_ptp, p->use_buffered, p->session_id,
-                           &p->format);
+                           p->audio_format);
 
     /* Open UDP sockets */
     p->data_sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -2429,9 +2474,6 @@ static bool ap2_native_connect(struct ap2cl_s *p)
     getsockname(p->ctrl_sock, (struct sockaddr *)&cs_local, &len);
     int local_ctrl_port = ntohs(cs_local.sin_port);
 
-    /* Determine audio format */
-    uint64_t audio_format = ap2_audio_format_code(&p->format);
-
     /* Realtime (type 96) streams the audio over UDP and carries our data port
      * in the SETUP; buffered (type 103) pushes RTP over a TCP connection to
      * the receiver's dataPort, so we advertise no dataPort and let the
@@ -2440,10 +2482,10 @@ static bool ap2_native_connect(struct ap2cl_s *p)
 
     struct ap2_plist *ssp = ap2_plist_create();
     ap2_plist_stream_begin(ssp);
-    ap2_plist_stream_add_int(ssp, "audioFormat", audio_format);
+    ap2_plist_stream_add_int(ssp, "audioFormat", p->audio_format);
     ap2_plist_stream_add_string(ssp, "audioMode", "default");
     ap2_plist_stream_add_int(ssp, "controlPort", local_ctrl_port);
-    ap2_plist_stream_add_int(ssp, "ct", 2);  /* ALAC */
+    ap2_plist_stream_add_int(ssp, "ct", p->aac ? 4 : 2);  /* AAC : ALAC */
     if (!p->use_buffered)
         ap2_plist_stream_add_int(ssp, "dataPort", local_data_port);
     ap2_plist_stream_add_bool(ssp, "isMedia", true);
@@ -2459,7 +2501,8 @@ static bool ap2_native_connect(struct ap2cl_s *p)
         ap2_plist_stream_add_int(ssp, "latencyMin", 11025);
     }
     ap2_plist_stream_add_data(ssp, "shk", p->audio_key, 32);
-    ap2_plist_stream_add_int(ssp, "spf", 352);
+    ap2_plist_stream_add_int(ssp, "spf", p->aac ? AAC_ENC_UNIT_FRAMES
+                                                : AP2_FRAMES_PER_CHUNK);
     ap2_plist_stream_add_int(ssp, "sr", p->format.sample_rate);
     ap2_plist_stream_add_int(ssp, "streamConnectionID", p->session_id);
     ap2_plist_stream_add_bool(ssp, "supportsDynamicStreamID", false);
@@ -2622,6 +2665,13 @@ static bool ap2_native_connect(struct ap2cl_s *p)
         }
         int one = 1;
         setsockopt(p->buffered_sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_THIN_LINEAR_TIMEOUTS
+        /* AAC keeps too few packets in flight for TCP to repair repeated loss
+         * without timeouts; stop those from doubling past our lead. */
+        if (p->aac)
+            setsockopt(p->buffered_sock, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS,
+                       &one, sizeof(one));
+#endif
         LOG_INFO("[AP2] Buffered data TCP connected to %s:%d",
                  p->device.address, ntohs(p->data_addr.sin_port));
     }
@@ -2966,16 +3016,18 @@ static uint32_t ap2_buffered_wire_seq(uint16_t seq)
     return (103u << 16) | seq;
 }
 
-/* Fill the 12-byte RTP header of the next buffered packet. The marker bit is
- * set on the first packet, mirroring the realtime header shape. */
-static void ap2_buffered_rtp_header(const struct ap2cl_s *p, uint8_t hdr[12])
+/* Fill the 12-byte RTP header of the next buffered packet, whose audio starts
+ * at `rtp`. The marker bit is set on the first packet, mirroring the realtime
+ * header shape. */
+static void ap2_buffered_rtp_header(const struct ap2cl_s *p, uint32_t rtp,
+                                    uint8_t hdr[12])
 {
     uint32_t seq = ap2_buffered_wire_seq(p->seq_number);
     hdr[0] = 0x80;
     hdr[1] = (uint8_t)((p->first_packet ? 0x80 : 0x00) | (seq >> 16));
     hdr[2] = (uint8_t)(seq >> 8);
     hdr[3] = (uint8_t)seq;
-    uint32_t ts_be = htonl(p->rtp_timestamp);
+    uint32_t ts_be = htonl(rtp);
     memcpy(hdr + 4, &ts_be, 4);
     uint32_t ssrc_be = htonl(p->ssrc);
     memcpy(hdr + 8, &ssrc_be, 4);
@@ -3213,7 +3265,8 @@ static int ap2_buffered_flush_pending(struct ap2cl_s *p)
     return 1;
 }
 
-/* Push one encoded chunk over the buffered TCP data connection. The wire
+/* Encode one chunk and push it over the buffered TCP data connection. AAC
+ * units span several chunks, so there a chunk may complete no packet. The wire
  * frame is a 2-byte big-endian length prefix (counting itself) followed by
  * the encrypted RTP packet [12B hdr][ciphertext][16B tag][8B nonce]. TCP
  * provides reliability; the pacing gate (ap2cl_accept_frames) provides flow
@@ -3221,14 +3274,28 @@ static int ap2_buffered_flush_pending(struct ap2cl_s *p)
 static ap2_send_result_t ap2_buffered_send_chunk(
     struct ap2cl_s *p, uint8_t *sample, int frames)
 {
-    if (p->buffered_sock < 0 || !p->alac) {
+    if (p->buffered_sock < 0 || (!p->alac && !p->aac)) {
         LOG_ERROR("[AP2] Buffered audio channel is unavailable");
         return AP2_SEND_FATAL;
     }
 
     uint8_t *encoded = NULL;
     int enc_size = 0;
-    pcm_to_alac(p->alac, sample, frames, &encoded, &enc_size);
+    uint32_t rtp = p->rtp_timestamp;
+    if (p->aac) {
+        if (!aac_enc_encode(p->aac, sample, frames, p->rtp_timestamp, &encoded,
+                            &enc_size, &rtp)) {
+            LOG_ERROR("[AP2] AAC encoder failed");
+            return AP2_SEND_FATAL;
+        }
+        if (!encoded) {
+            p->rtp_timestamp += frames;
+            p->head_ts += frames;
+            return AP2_SEND_SENT;
+        }
+    } else {
+        pcm_to_alac(p->alac, sample, frames, &encoded, &enc_size);
+    }
     if (!encoded || enc_size <= 0) {
         LOG_ERROR("[AP2] ALAC encoder failed for buffered audio");
         free(encoded);
@@ -3243,7 +3310,7 @@ static ap2_send_result_t ap2_buffered_send_chunk(
     }
 
     uint8_t rtp_hdr[12];
-    ap2_buffered_rtp_header(p, rtp_hdr);
+    ap2_buffered_rtp_header(p, rtp, rtp_hdr);
     /* Nonce = 4 zero bytes + an 8-byte little-endian per-packet counter at
      * offset 4; the same 8 counter bytes trail the packet so the receiver
      * reconstructs the nonce explicitly (a 2-byte sequence would wrap and
@@ -3652,6 +3719,7 @@ bool ap2cl_destroy(struct ap2cl_s *p)
     if (p->ptp) ap2_ptp_destroy(p->ptp);
     if (p->mrp) ap2_mrp_destroy(p->mrp);
     if (p->alac) alac_delete_encoder(p->alac);
+    aac_enc_destroy(p->aac);
     /* Close the RTSP socket under the lock so an in-flight request/response
      * cycle on another thread finishes first and a later cycle sees -1
      * instead of writing into a reused descriptor. */
@@ -3786,6 +3854,11 @@ void ap2cl_set_buffered(struct ap2cl_s *p, bool enable)
     if (!p) return;
     p->buffered_requested = enable;
     if (enable) LOG_INFO("[AP2] Buffered audio (type 103) requested");
+}
+
+void ap2cl_set_aac(struct ap2cl_s *p, bool enable)
+{
+    if (p) p->aac_requested = enable;
 }
 
 void ap2cl_set_start_join(struct ap2cl_s *p, bool join)
@@ -6197,6 +6270,12 @@ void ap2cl_format_capabilities(struct ap2cl_s *p,
     caps->buffered_formats = p->buffered_formats;
     caps->realtime_known = p->realtime_formats_known;
     caps->buffered_known = p->buffered_formats_known;
+    caps->aac_formats = p->aac_formats;
+}
+
+int ap2cl_encoder_tail_frames(struct ap2cl_s *p)
+{
+    return p && p->aac ? AAC_ENC_TAIL_FRAMES : 0;
 }
 
 void ap2cl_latency_info(struct ap2cl_s *p, int *lead_ms, uint32_t *dev_min, uint32_t *dev_max)
@@ -6379,7 +6458,8 @@ void ap2cl_test_set_splice(struct ap2cl_s *p, bool enable)
 uint32_t ap2cl_test_rtp_ssrc(bool ptp, bool buffered, uint32_t session_id,
                              const ap2_audio_format_t *format)
 {
-    return ap2_rtp_ssrc(ptp, buffered, session_id, format);
+    return ap2_rtp_ssrc(ptp, buffered, session_id,
+                        ap2_audio_format_code(format));
 }
 
 bool ap2cl_test_splice_default(const char *txt, const char *am)
@@ -6521,7 +6601,28 @@ void ap2cl_test_set_buffered_sock(struct ap2cl_s *p, int fd)
 
 void ap2cl_test_buffered_rtp_header(struct ap2cl_s *p, uint8_t hdr[12])
 {
-    ap2_buffered_rtp_header(p, hdr);
+    ap2_buffered_rtp_header(p, p->rtp_timestamp, hdr);
+}
+
+/* Settle the codec as a connect does, for a receiver whose /info listed
+ * `buffered_formats` (0 = no table). */
+void ap2cl_test_settle_codec(struct ap2cl_s *p, uint64_t buffered_formats)
+{
+    p->audio_format = ap2_audio_format_code(&p->format);
+    p->buffered_formats = buffered_formats;
+    p->buffered_formats_known = buffered_formats != 0;
+    ap2_settle_codec(p);
+    p->use_buffered = p->buffered_requested && p->use_ptp;
+    p->ssrc = ap2_rtp_ssrc(p->use_ptp, p->use_buffered, p->session_id,
+                           p->audio_format);
+}
+
+/* Give the session an audio key, or take it away: with one the control channel
+ * is encrypted too, which a scripted RTSP peer cannot read. */
+void ap2cl_test_set_audio_key(struct ap2cl_s *p, bool enable)
+{
+    if (p->hap) ap2_hap_destroy(p->hap);
+    p->hap = enable ? ap2_hap_create(NULL) : NULL;
 }
 
 void ap2cl_test_set_apple_model(struct ap2cl_s *p, bool apple)
