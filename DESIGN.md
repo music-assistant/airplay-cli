@@ -1240,8 +1240,12 @@ path — TCP is the reliability layer — and playback is scheduled entirely by
 `SETRATEANCHORTIME`: "sample rtpTime renders at PTP time networkTime, at
 rate". Rate 1 plays, rate 0 pauses in place; `FLUSHBUFFERED`
 (`flushUntilSeq`/`flushUntilTS`) discards the receiver's buffer, so a warm
-seek is FLUSHBUFFERED + a fresh rate-1 anchor and needs none of the splice
-timeline's machinery (the splice path is bypassed on buffered sessions). A
+seek is a rate-0 anchor, FLUSHBUFFERED and a fresh rate-1 anchor and needs
+none of the splice timeline's machinery (the splice path is bypassed on
+buffered sessions). The rate-0 anchor comes first because a receiver flushed
+while it renders need not stop: a Sonos plays the old audio for about another
+second, misses the start of the new and, in a group, can play ahead of the
+others until it corrects itself seconds later. A
 commanded START maps 1:1 onto the anchor — the anchor's networkTime IS the
 commanded instant on the shared PTP timeline, which is also why a mixed
 group (buffered and realtime members) can share one start instant: both
