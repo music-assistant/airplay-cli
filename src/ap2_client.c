@@ -2663,6 +2663,13 @@ static bool ap2_native_connect(struct ap2cl_s *p)
         }
         int one = 1;
         setsockopt(p->buffered_sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_THIN_LINEAR_TIMEOUTS
+        /* AAC keeps too few packets in flight for TCP to repair repeated loss
+         * without timeouts; stop those from doubling past our lead. */
+        if (p->aac)
+            setsockopt(p->buffered_sock, IPPROTO_TCP, TCP_THIN_LINEAR_TIMEOUTS,
+                       &one, sizeof(one));
+#endif
         LOG_INFO("[AP2] Buffered data TCP connected to %s:%d",
                  p->device.address, ntohs(p->data_addr.sin_port));
     }
