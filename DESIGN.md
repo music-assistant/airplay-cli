@@ -847,6 +847,13 @@ before a cut is left to come out after it. A held pause makes no jump and
 continues the stream. At the end of the input the audio loop adds 70 ms of
 silence, which brings the last of the audio out of the encoder.
 
+It is for a link that is too slow for ALAC: measured on a HomePod and a Sonos
+Port, ALAC of about 1 Mbit/s breaks up from 900 kbit/s down while AAC still
+plays at 320. Random packet loss alone is no reason to pick it on a HomePod,
+whose realtime ALAC stream recovers lost packets better than TCP does. AAC
+packets are so few that TCP repairs repeated loss by timeout, so on Linux the
+data connection sets `TCP_THIN_LINEAR_TIMEOUTS` to keep those from doubling.
+
 **Realtime (type 96) packet**:
 `[12B RTP header][ALAC ciphertext][16B Poly1305 tag][8B trailing nonce]` over
 UDP. ChaCha20-Poly1305 with key = `shk`; nonce = 12 bytes, zero except the
