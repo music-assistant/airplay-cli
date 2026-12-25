@@ -248,6 +248,7 @@ cliairplay [options] --cmdpipe <path> <host_ip>
 | `--publish-ip <ip>` | Address advertised to devices (timing-peer lists) when it differs from the bind address (Docker bridge, NAT). |
 | `--name <name>` | Device name (native flow). |
 | `--hostname <host>` | Device hostname (native flow). |
+| `--group-uuid <uuid>` | AirPlay group UUID announced to the receiver (native flow with PTP timing). Pass the same one to every member of a sync group so that iOS shows them as one group ("Kitchen + Hall") instead of as separate sessions. Takes the 8-4-4-4-12 hex form. An Apple TV given one also gets the relay declaration below. Default: a random one per connect. |
 | `--ptp` | Force PTP grandmaster timing (binds UDP 319/320, needs privilege). Default: auto by the SupportsPTP feature bit. |
 | `--timing <auto\|ptp\|ntp>` | Session timing. `auto` (default) follows the SupportsPTP bit (or `--ptp`); `ntp` forces the NTP responder — the escape for receivers that advertise PTP but never answer a clock probe (e.g. AirPlay-2 video-class TVs). An NTP-timed route never selects the buffered stream. |
 | `--buffered` | Force the buffered stream (type 103, RTP over TCP + PTP anchor) on a native PTP route. Default: auto by the SupportsBufferedAudio feature bit, except on Apple receivers and an in-code deny-list of measured-hostile models. `CLIAIRPLAY_BUFFERED=0\|1` outranks both — kill switch / fleet A/B lever. |
@@ -388,8 +389,12 @@ diagnosis.
 HomePod native PTP sessions declare relay support so iOS can expose metadata,
 artwork, and playback controls in Home and Control Other Speakers & TVs.
 `CLIAIRPLAY_CONTROL_RELAY=0` disables this declaration; disabling MediaRemote
-also disables it. This does not enable the Home app volume slider. NTP sessions
-and other receiver models are unchanged. See `DESIGN.md` §8 for validation limits.
+also disables it. This does not enable the Home app volume slider. An Apple TV
+gets the declaration with `--group-uuid` only, as it does not take over the
+group UUID otherwise. It is then not told of a pause beyond the halted timeline,
+and a pause it sends while paused is reported as `play`: told of the pause, it
+sends nothing for the press that resumes. NTP sessions and other receiver models
+are unchanged. See `DESIGN.md` §8 for validation limits.
 
 `ITEMID` keys the now-playing item identity: metadata re-sent under the same
 id updates the item in place (a tag refinement never presents as a new

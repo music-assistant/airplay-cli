@@ -869,12 +869,48 @@ neither need nor render it. `CLIAIRPLAY_MRP=0` disables the whole path
 `senderSupportsRelay=true` and `isMultiSelectAirPlay=true` for HomePod
 (`AudioAccessory`) models when MediaRemote is enabled. This lets iOS discover
 the native playback controls without a proxy or Companion service.
-`CLIAIRPLAY_CONTROL_RELAY=0` disables the declaration. NTP sessions and other
-receiver models are unchanged. Metadata, artwork, and pause/resume in Home
+`CLIAIRPLAY_CONTROL_RELAY=0` disables the declaration. An Apple TV gets it with
+a shared group UUID only (below); NTP sessions and other receiver models are
+unchanged. Metadata, artwork, and pause/resume in Home
 and Control Center were verified on a HomePod mini running OS 27.2, along with
 multiroom playback combining a stereo pair and a single HomePod. The Home app
 volume slider is not enabled by this declaration. Other OS releases and
 long-run reliability remain unverified.
+
+**One iOS entry per group.** SETUP names a `groupUUID`, repeated as
+`airPlayGroupID` in DEVICE_INFO field 42. iOS lists receivers whose sessions
+name different ones as separate now-playing entries, so a caller that plays to
+several passes all of them the same `--group-uuid`. Measured with two HomePods
+on OS 27.2.1 (2026-12-23): with a random UUID each, iOS listed them separately;
+with a shared one, the lock screen and player showed a single entry named after
+both ("Flur + Küche"). `sessionUUID` stayed random per connect and
+`groupContainsGroupLeader` false in both cases.
+
+iOS lists the HomePods of an Apple TV's home theater set through the Apple TV:
+playing to those HomePods only, it left them out of the entry although they
+advertised the shared UUID. The Apple TV took the UUID over only when its SETUP
+also declared the relay above. Measured with an Apple TV (AppleTV11,1) and its
+two HomePods (AudioAccessory6,1) next to two other HomePods (AudioAccessory1,1),
+all on OS 27.2.1 (2026-12-23):
+
+| SETUP to the Apple TV | Advertised `gid` | iOS entry | Its remote |
+|---|---|---|---|
+| neither key | its own | without the set | not tested |
+| `isMultiSelectAirPlay` only | its own | without the set | pause and resume |
+| `senderSupportsRelay` only | not recorded | not recorded | pause only |
+| both keys | the shared one | with the set | pause only |
+| both keys, paused state withheld | the shared one | with the set | pause and resume |
+
+With both keys the Apple TV sent `paus` for the first press and nothing for the
+next one once it had been told of the pause. Setting `groupContainsGroupLeader`,
+leaving out `airPlayGroupID` or repeating the registration after the pause did
+not change that. Without `updateMRPlaybackState` paused it sends `paus` for the
+second press as well. So a grouped Apple TV gets the rate-0 timeline of a pause
+but not the state, and a `paus` that arrives a second or more into the pause is
+reported as `play` (`AP2_PAUSE_REPEAT_MS`; an earlier one may be MediaRemote
+repeating the first). A pause meant as one, asked of an Apple TV that is paused
+already, therefore resumes. An Apple TV without `--group-uuid` gets neither the
+keys nor this handling.
 
 **Channel keys.** The event (`Events-Salt`) and DataStream channel keys are
 HKDF-SHA512 over the pairing's full secret: the 32-byte X25519 shared secret

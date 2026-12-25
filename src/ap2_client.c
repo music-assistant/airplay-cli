@@ -317,6 +317,8 @@ struct ap2cl_s {
     bool mrp_shuffle;                    /* advertised shuffle state */
     ap2_remote_repeat_t mrp_repeat;      /* advertised repeat mode */
     int mrp_last_playback_state;
+    _Atomic uint64_t mrp_pause_withheld_ms;  /* when a grouped Apple TV was not told
+                                              * of a pause, 0 while there is none */
     /* Identity of the last metadata bundle that fully delivered (DMAP, and
      * the MRP push where active): a byte-identical repeat is skipped end to
      * end, mirroring the artwork "unchanged" no-op — every redundant replace
@@ -466,6 +468,7 @@ struct ap2cl_s {
     char session_url[128];
     char session_uuid[40];
     char group_uuid[40];
+    char shared_group_uuid[40];  /* --group-uuid, empty if unset */
     uint32_t session_id;
     int cseq;
 
@@ -512,10 +515,29 @@ static void ap2_clock_verify_reap_poller(struct ap2cl_s *p);
 static void ap2_clock_poller_ensure(struct ap2cl_s *p);
 static uint64_t ap2_ntp_to_unix_ms(uint64_t ntp);
 
+/* MediaRemote repeats a command it sees no effect of; a pause this soon after
+ * the last one is taken for such a repeat, not for a press to resume. */
+#define AP2_PAUSE_REPEAT_MS 1000
+
+static uint64_t ap2_monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
 static void ap2_remote_command_received(
     ap2_remote_command_t command, int64_t value, void *userdata)
 {
     struct ap2cl_s *p = userdata;
+    /* An Apple TV that was not told of the pause (ap2_mrp_send_playback_state)
+     * sends another pause for the press that resumes. */
+    uint64_t paused_ms = p ? atomic_load(&p->mrp_pause_withheld_ms) : 0;
+    if (command == AP2_REMOTE_COMMAND_PAUSE && paused_ms &&
+        ap2_monotonic_ms() - paused_ms >= AP2_PAUSE_REPEAT_MS) {
+        LOG_INFO("[MRP] pause while paused: reported as play");
+        command = AP2_REMOTE_COMMAND_PLAY;
+    }
     if (p && p->remote_command_cb)
         p->remote_command_cb(command, value, p->remote_command_userdata);
 }
@@ -1310,6 +1332,18 @@ static void ap2_gen_uuid(char out[37])
              u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
 }
 
+/* Settle the session's group UUID: the caller's shared one, else a random one
+ * per connect. */
+static void ap2_resolve_group_uuid(struct ap2cl_s *p)
+{
+    if (p->shared_group_uuid[0])
+        memcpy(p->group_uuid, p->shared_group_uuid, sizeof(p->group_uuid));
+    else
+        ap2_gen_uuid(p->group_uuid);
+    LOG_INFO("[AP2] group UUID %s (%s)", p->group_uuid,
+             p->shared_group_uuid[0] ? "shared" : "own");
+}
+
 /* Parse up to 8 bytes from a hex identifier string (e.g. the 16-char DACP ID).
  * Returns the number of bytes parsed. */
 static int ap2_dacp_bytes(const char *dacp, uint8_t out[8])
@@ -1463,13 +1497,26 @@ static bool ap2_model_prefix(const char *txt, const char *am, const char *prefix
 }
 
 /* Declare relay support on HomePod native PTP sessions so iOS can expose
- * their existing MediaRemote controls. Keep the change scoped to HomePod, and
- * do not advertise controls when their event/metadata path is disabled. */
-static bool ap2_control_relay_enabled(const char *txt, const char *am)
+ * their existing MediaRemote controls, and do not advertise controls when their
+ * event/metadata path is disabled. An Apple TV only takes over the group UUID
+ * of a session that declares it, but its remote then needs the workaround of
+ * ap2_grouped_apple_tv(), so it gets it with a shared group UUID only. */
+static bool ap2_control_relay_enabled(const char *txt, const char *am, bool shared_group)
 {
-    return ap2_model_prefix(txt, am, "AudioAccessory") &&
+    return (ap2_model_prefix(txt, am, "AudioAccessory") ||
+            (shared_group && ap2_model_prefix(txt, am, "AppleTV"))) &&
            ap2_env_enabled("CLIAIRPLAY_MRP", true) &&
            ap2_env_enabled("CLIAIRPLAY_CONTROL_RELAY", true);
+}
+
+/* Whether the receiver is an Apple TV that takes part in a group. Such a one
+ * sends nothing for a press of its remote once it was told of a pause, so it is
+ * only given the halted timeline, not the paused state (DESIGN.md §8). */
+static bool ap2_grouped_apple_tv(const struct ap2cl_s *p)
+{
+    return p->use_ptp && p->shared_group_uuid[0] &&
+           ap2_model_prefix(p->device.txt_records, p->am, "AppleTV") &&
+           ap2_control_relay_enabled(p->device.txt_records, p->am, true);
 }
 
 /* Leading integer of a TXT version field, or -1 when absent. The value runs to
@@ -1743,10 +1790,11 @@ static int ap2_make_session_setup(struct ap2cl_s *p, const char *dev_colon,
         ap2_pl_dict_set(root, "macAddress", ap2_pl_string(mac_colon));
         ap2_pl_dict_set(root, "groupUUID", ap2_pl_string(p->group_uuid));
         ap2_pl_dict_set(root, "groupContainsGroupLeader", ap2_pl_bool(false));
-        if (ap2_control_relay_enabled(p->device.txt_records, p->am)) {
+        if (ap2_control_relay_enabled(p->device.txt_records, p->am,
+                                      p->shared_group_uuid[0] != '\0')) {
             ap2_pl_dict_set(root, "senderSupportsRelay", ap2_pl_bool(true));
             ap2_pl_dict_set(root, "isMultiSelectAirPlay", ap2_pl_bool(true));
-            LOG_INFO("[AP2] HomePod control relay enabled (PTP session)");
+            LOG_INFO("[AP2] control relay enabled (PTP session)");
         }
         ap2_pl_dict_set(root, "timingPeerInfo",
                         ap2_make_timing_peer(peer_id, timeline_id, our_addr));
@@ -2230,7 +2278,7 @@ static bool ap2_native_connect(struct ap2cl_s *p)
              uuid_bytes[4], uuid_bytes[5], uuid_bytes[6], uuid_bytes[7],
              uuid_bytes[8], uuid_bytes[9], uuid_bytes[10], uuid_bytes[11],
              uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]);
-    ap2_gen_uuid(p->group_uuid);
+    ap2_resolve_group_uuid(p);
 
     /* 1. GET /info */
     if (!ap2_native_get_info(p)) return false;
@@ -3718,6 +3766,24 @@ void ap2cl_set_client_app_id(struct ap2cl_s *p, const char *app_id)
     if (!p || !app_id) return;
     free(p->client_app_id);
     p->client_app_id = strdup(app_id);
+}
+
+bool ap2_group_uuid_valid(const char *uuid)
+{
+    if (!uuid || strlen(uuid) != 36) return false;
+    for (int i = 0; i < 36; i++) {
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? uuid[i] != '-' : !isxdigit((unsigned char)uuid[i])) return false;
+    }
+    return true;
+}
+
+void ap2cl_set_group_uuid(struct ap2cl_s *p, const char *uuid)
+{
+    if (!p || !ap2_group_uuid_valid(uuid)) return;
+    for (int i = 0; i < 36; i++)
+        p->shared_group_uuid[i] = (char)toupper((unsigned char)uuid[i]);
+    p->shared_group_uuid[36] = '\0';
 }
 
 /* Effective splice queue depth: the compiled default unless the caller
@@ -5646,6 +5712,14 @@ static int ap2_mrp_send_playback_state(struct ap2cl_s *p,
     if (!p || !p->mrp || p->flow != FLOW_NATIVE_AP2 || p->sock_fd < 0)
         return -1;
     if (!force && p->mrp_last_playback_state == state) return 200;
+    if (state == AP2_MRP_PLAYBACK_PAUSED && ap2_grouped_apple_tv(p)) {
+        if (!atomic_load(&p->mrp_pause_withheld_ms))
+            atomic_store(&p->mrp_pause_withheld_ms, ap2_monotonic_ms());
+        p->mrp_last_playback_state = state;
+        LOG_INFO("[MRP] paused state withheld from the grouped Apple TV");
+        return 200;
+    }
+    atomic_store(&p->mrp_pause_withheld_ms, 0);
 
     int status = ap2_mrp_post_command(
         p, ap2_mrp_build_playbackstate_command,
@@ -6387,6 +6461,15 @@ bool ap2cl_test_splice_default(const char *txt, const char *am)
     return !ap2_splice_denied(txt, am);
 }
 
+/* A command of the receiver, age_ms after a withheld pause. */
+void ap2cl_test_remote_command(struct ap2cl_s *p, ap2_remote_command_t command,
+                               uint64_t age_ms)
+{
+    if (atomic_load(&p->mrp_pause_withheld_ms))
+        atomic_store(&p->mrp_pause_withheld_ms, ap2_monotonic_ms() - age_ms);
+    ap2_remote_command_received(command, -1, p);
+}
+
 void ap2cl_test_set_anchor_valid(struct ap2cl_s *p, bool valid)
 {
     p->rt_anchor_valid = valid;
@@ -6563,9 +6646,10 @@ bool ap2cl_test_mrp_type130_enabled(void)
 }
 
 /* Serialize the production SETUP builder for protocol-level fixture checks. */
-int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out)
+int ap2cl_test_session_setup(bool use_ptp, const char *model, bool shared_group, uint8_t **out)
 {
     struct ap2cl_s p = {0};
+    if (shared_group) snprintf(p.shared_group_uuid, sizeof(p.shared_group_uuid), "test-group");
     p.use_ptp = use_ptp;
     p.am = (char *)model;
     snprintf(p.session_uuid, sizeof(p.session_uuid), "test-session");
@@ -6575,9 +6659,16 @@ int ap2cl_test_session_setup(bool use_ptp, const char *model, uint8_t **out)
                                    "127.0.0.1", true, 12345, 123, out);
 }
 
-bool ap2cl_test_control_relay_enabled(const char *txt, const char *am)
+/* The group UUID a connect of this client would use. */
+const char *ap2cl_test_resolve_group_uuid(struct ap2cl_s *p)
 {
-    return ap2_control_relay_enabled(txt, am);
+    ap2_resolve_group_uuid(p);
+    return p->group_uuid;
+}
+
+bool ap2cl_test_control_relay_enabled(const char *txt, const char *am, bool shared_group)
+{
+    return ap2_control_relay_enabled(txt, am, shared_group);
 }
 
 int ap2cl_test_mrp_playback_state(struct ap2cl_s *p)
