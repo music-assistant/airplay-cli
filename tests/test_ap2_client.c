@@ -4921,22 +4921,24 @@ static void test_aac_codec_choice(void)
         bool ptp;
         const char *env;      /* CLIAIRPLAY_BUFFERED */
         int sample_rate;
+        int channels;
         uint64_t listed;      /* bufferStream table, 0 = none in /info */
         uint64_t sent;        /* the audioFormat the session settles on */
         uint64_t available;
     } cases[] = {
-        {homepod, true, true, NULL, 44100, both | ALAC_44, AAC_44, both},
-        {homepod, true, true, NULL, 48000, both | ALAC_44, AAC_48, both},
-        {sonos, true, true, NULL, 44100, both | ALAC_44, AAC_44, both},
+        {homepod, true, true, NULL, 44100, 2, both | ALAC_44, AAC_44, both},
+        {homepod, true, true, NULL, 48000, 2, both | ALAC_44, AAC_48, both},
+        {sonos, true, true, NULL, 44100, 2, both | ALAC_44, AAC_44, both},
         /* not asked for: reported, not sent */
-        {homepod, false, true, NULL, 44100, both, ALAC_44, both},
-        {apple_tv, true, true, NULL, 44100, both, ALAC_44, 0},
-        {realtime_only, true, true, NULL, 44100, both, ALAC_44, 0},
-        {homepod, true, false, NULL, 44100, both, ALAC_44, 0},
-        {homepod, true, true, "0", 44100, both, ALAC_44, 0},
-        {homepod, true, true, NULL, 48000, AAC_44, ALAC_48, AAC_44},
-        {homepod, true, true, NULL, 44100, ALAC_44, ALAC_44, 0},
-        {homepod, true, true, NULL, 44100, 0, ALAC_44, 0},
+        {homepod, false, true, NULL, 44100, 2, both, ALAC_44, both},
+        {apple_tv, true, true, NULL, 44100, 2, both, ALAC_44, 0},
+        {realtime_only, true, true, NULL, 44100, 2, both, ALAC_44, 0},
+        {homepod, true, false, NULL, 44100, 2, both, ALAC_44, 0},
+        {homepod, true, true, "0", 44100, 2, both, ALAC_44, 0},
+        {homepod, true, true, NULL, 48000, 2, AAC_44, ALAC_48, AAC_44},
+        {homepod, true, true, NULL, 44100, 2, ALAC_44, ALAC_44, 0},
+        {homepod, true, true, NULL, 44100, 2, 0, ALAC_44, 0},
+        {homepod, true, true, NULL, 44100, 1, both, ALAC_44, 0},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         ap2_device_info_t device = {
@@ -4948,7 +4950,7 @@ static void test_aac_codec_choice(void)
         ap2_audio_format_t format = {
             .sample_rate = cases[i].sample_rate,
             .bit_depth = 16,
-            .channels = 2,
+            .channels = cases[i].channels,
         };
         struct ap2cl_s *client = ap2cl_create(
             &device, &format, NULL, NULL, NULL, NULL, 2000, 100);

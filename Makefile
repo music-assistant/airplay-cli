@@ -144,14 +144,12 @@ LIBCODECS_PATCHED = $(CODECS)/$(HOST)/$(PLATFORM)/libcodecs_patched.a
 LIBRARY = $(LIBCODECS_PATCHED) $(MDNS)/$(HOST)/$(PLATFORM)/libmdns.a $(FFMPEG_LIBS)
 
 # FFmpeg's native AAC encoder, the only part of FFmpeg that is built. The
-# pinned commit is fetched and built once per platform, outside BUILDDIR so
-# `make clean` keeps it. Building only from C and inline assembly needs no
-# assembler besides the compiler.
-# renovate: datasource=github-tags depName=FFmpeg/FFmpeg
-FFMPEG_VERSION = 9.0.3
+# pinned commit (release 9.0.3) is fetched and built once per platform, outside
+# BUILDDIR so `make clean` keeps it. Building only from C and inline assembly
+# needs no assembler besides the compiler.
 FFMPEG_SHA     = 76c070aa057b590b75343e848f8b98b03c496572
 FFMPEG_URL     = https://github.com/FFmpeg/FFmpeg.git
-FFMPEG         = build/ffmpeg/$(FFMPEG_VERSION)/$(HOST)-$(PLATFORM)
+FFMPEG         = build/ffmpeg/$(FFMPEG_SHA)/$(HOST)-$(PLATFORM)
 FFMPEG_LIBS    = $(FFMPEG)/lib/libavcodec.a $(FFMPEG)/lib/libavutil.a
 FFMPEG_CONFIG  = --cc="$(CC)" --cross-prefix="$(filter-out $(CC),$(CC:%gcc=%))" \
 	--enable-cross-compile --target-os=$(HOST:macos=darwin) --arch=$(PLATFORM) \

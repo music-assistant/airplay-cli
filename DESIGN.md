@@ -829,7 +829,7 @@ Hi-res rides the realtime stream.
 exists on the buffered stream (§9) only. A receiver is sent it when all of this
 holds, and gets its ALAC stream otherwise:
 
-- the session is native with PTP timing;
+- the session is stereo and native, with PTP timing;
 - the `bufferStream` table in its `/info` lists AAC-LC at the session's rate;
 - it qualifies for the buffered stream (§9), or is a HomePod
   (`AudioAccessory*`): those play AAC on it while their ALAC goes realtime. An

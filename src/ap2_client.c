@@ -2025,7 +2025,7 @@ static uint64_t ap2_aac_formats(const struct ap2cl_s *p)
     const char *txt = p->device.txt_records;
     ap2_route_t route = {.native = true, .ptp = p->use_ptp};
     bool homepod = ap2_model_prefix(txt, p->am, "AudioAccessory");
-    if (!p->buffered_formats_known ||
+    if (p->format.channels != 2 || !p->buffered_formats_known ||
         !ap2_buffered_route(&route, txt, p->am, homepod))
         return 0;
     return p->buffered_formats &

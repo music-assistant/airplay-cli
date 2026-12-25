@@ -41,10 +41,10 @@ libraries (crosstools, libmdns, libcodecs).
 
 ### Note on FFmpeg
 
-FFmpeg is configured without its GPL and nonfree parts and built with only its
-native AAC encoder. That code is received under the GNU Lesser General Public
-License, version 2.1 or later, and conveyed here under the GNU General Public
-License, version 3, as section 3 of that license permits.
+FFmpeg is configured without its GPL and nonfree parts and built, unmodified,
+with only its native AAC encoder. That code stays under the GNU Lesser General
+Public License, version 2.1 or later. To rebuild `cliairplay` with a modified
+FFmpeg, change the commit the `Makefile` fetches.
 
 ## In the source tree but not in the binaries
 
@@ -77,6 +77,10 @@ The full text of the GNU General Public License, version 3, is in
 [LICENSE](LICENSE). The raop_play-lineage files and `aes.c` were received
 under "GPL version 2 or (at your option) any later version" and are conveyed
 here, as that grant permits, under version 3. mdnssd is GPL-3.0.
+
+### GNU Lesser General Public License (FFmpeg)
+
+The full text of version 2.1 is in [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt).
 
 ### MIT License (crosstools, libmdns, libcodecs wrappers, libraop utilities — philippe44)
 
