@@ -53,7 +53,7 @@ typedef struct {
     int channels;       /* 2 (stereo) */
 } ap2_audio_format_t;
 
-/* The requested audioFormat and the /info-advertised per-stream format tables
+/* The session's audioFormat and the /info-advertised per-stream format tables
  * (bit masks in the audioFormat bit space). The tables are advisory: hardware
  * both understates and overstates them (DESIGN.md §11), so callers must treat
  * them as evidence, not proof. */
@@ -63,6 +63,8 @@ typedef struct {
     uint64_t buffered_formats;   /* advertised bufferStream mask */
     bool realtime_known;
     bool buffered_known;
+    uint64_t aac_formats;        /* AAC-LC formats the receiver can be sent,
+                                    requested or not (0 = none) */
 } ap2_format_capabilities_t;
 
 /* AP2 device info (from mDNS TXT records) */
@@ -606,6 +608,12 @@ void ap2cl_set_ptp_shared(struct ap2cl_s *p, bool enable);
  * timeline. Must be called before ap2cl_connect(). */
 void ap2cl_set_buffered(struct ap2cl_s *p, bool enable);
 
+/* Ask for AAC-LC at 256 kbit/s instead of ALAC. It rides the buffered stream,
+ * whatever ap2cl_set_buffered() says; a receiver that cannot be sent it gets
+ * ALAC as if this was never called (ap2cl_format_capabilities tells which).
+ * Must be called before ap2cl_connect(). */
+void ap2cl_set_aac(struct ap2cl_s *p, bool enable);
+
 /* Set the address we advertise to the device (multi-homed hosts), used
  * wherever the protocol carries our own address (e.g. timing peer lists).
  * Defaults to the bind/source address when unset. */
@@ -620,10 +628,14 @@ void ap2cl_set_client_name(struct ap2cl_s *p, const char *name);
  * receiver. */
 void ap2cl_set_client_app_id(struct ap2cl_s *p, const char *app_id);
 
-/* Return the requested format and the /info-advertised format capabilities
+/* Return the session's format and the /info-advertised format capabilities
  * (populated by the native flow's GET /info; zeroed otherwise). */
 void ap2cl_format_capabilities(struct ap2cl_s *p,
                                ap2_format_capabilities_t *caps);
+
+/* Frames of silence to send after the last audio of an input, so the encoder
+ * holds none of it back (0 for ALAC). */
+int ap2cl_encoder_tail_frames(struct ap2cl_s *p);
 
 /* Set the callback for validated receiver MediaRemote commands. Must be called
  * before ap2cl_connect(); the callback remains fixed for that session. */
