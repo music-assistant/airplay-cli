@@ -80,7 +80,7 @@ here, as that grant permits, under version 3. mdnssd is GPL-3.0.
 
 ### GNU Lesser General Public License (FFmpeg)
 
-The full text of version 2.1 is in [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt).
+The full text of version 2.1 is in [LICENSE-LGPL-2.1](LICENSE-LGPL-2.1).
 
 ### MIT License (crosstools, libmdns, libcodecs wrappers, libraop utilities — philippe44)
 

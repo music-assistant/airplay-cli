@@ -245,7 +245,7 @@ jobs:
             cp "artifacts/$binary/$binary" "release/$binary"
           done
           chmod +x release/cliairplay-*
-          cp LICENSE THIRD_PARTY_NOTICES.md release/
+          cp LICENSE LICENSE-LGPL-2.1 THIRD_PARTY_NOTICES.md release/
           (cd release && sha256sum "${binaries[@]}" > SHA256SUMS)
           ls -la release
       # gh uploads assets to a temporary draft and publishes only after every
@@ -289,6 +289,7 @@ jobs:
         run: |
           assets=(
             LICENSE
+            LICENSE-LGPL-2.1
             SHA256SUMS
             THIRD_PARTY_NOTICES.md
             cliairplay-linux-aarch64

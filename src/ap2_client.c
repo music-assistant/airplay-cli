@@ -2040,8 +2040,10 @@ static void ap2_settle_codec(struct ap2cl_s *p)
                                                      : AP2_FMT_AAC_LC_44100_2;
     p->aac_formats = ap2_aac_formats(p);
     if (!p->aac_requested) return;
+    /* chunks arrive as s16 or packed s24, whatever the exact depth asked for */
     if (p->aac_formats & format)
-        p->aac = aac_enc_create(p->format.sample_rate, p->format.bit_depth);
+        p->aac = aac_enc_create(p->format.sample_rate,
+                                p->format.bit_depth > 16 ? 24 : 16);
     if (!p->aac) {
         LOG_WARN("[AP2] AAC is not available on this receiver; sending ALAC");
         return;
