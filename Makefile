@@ -53,6 +53,8 @@ SESSION_TEST  = build/tests/test_ap2_session
 PTP_TEST      = build/tests/test_ap2_ptp
 PEERS_TEST    = build/tests/test_ap2_ptp_peers
 HOST_CLOCK_TEST = build/tests/test_host_clock
+OFFSET_TEST   = build/tests/test_ap2_ptp_offset
+NQPTP_TEST    = build/tests/test_ap2_nqptp
 TEST_CFLAGS   = -Wall -Wextra -Werror -O2 $(CPPFLAGS) $(EXTRA_CFLAGS)
 
 # Compiler flags
@@ -126,11 +128,11 @@ RAOP_SOURCES = raop_client.c rtsp_client.c \
 	alac.c
 
 # AirPlay 2 sources (new)
-AP2_SOURCES = ap2_client.c ap2_hap.c ap2_io.c ap2_ptp.c ap2_ptp_peers.c ap2_ptp_shm.c ap2_plist.c ap2_mrp.c ap2_session.c
+AP2_SOURCES = ap2_client.c ap2_hap.c ap2_io.c ap2_nqptp.c ap2_ptp.c ap2_ptp_offset.c ap2_ptp_peers.c ap2_ptp_shm.c ap2_plist.c ap2_mrp.c ap2_session.c
 
 # Common/CLI sources
 CLI_SOURCES = cross_log.c cross_ssl.c cross_util.c cross_net.c platform.c host_clock.c \
-	cliairplay.c raop_session.c raop_rtsp.c artwork.c announce.c pairing.cpp bplist.cpp ap2_bplist.cpp alac_ext.cpp
+	cliairplay.c aac_enc.c raop_session.c raop_rtsp.c artwork.c announce.c pairing.cpp bplist.cpp ap2_bplist.cpp alac_ext.cpp
 
 # Pre-built static libraries
 # We use a patched copy of libcodecs.a with the buggy alac_create_encoder removed,
@@ -139,7 +141,23 @@ CLI_SOURCES = cross_log.c cross_ssl.c cross_util.c cross_net.c platform.c host_c
 # archive that references its member libraries by path relative to its own
 # directory, so copying it elsewhere would break those references at link time.
 LIBCODECS_PATCHED = $(CODECS)/$(HOST)/$(PLATFORM)/libcodecs_patched.a
-LIBRARY = $(LIBCODECS_PATCHED) $(MDNS)/$(HOST)/$(PLATFORM)/libmdns.a
+LIBRARY = $(LIBCODECS_PATCHED) $(MDNS)/$(HOST)/$(PLATFORM)/libmdns.a $(FFMPEG_LIBS)
+
+# FFmpeg's native AAC encoder, the only part of FFmpeg that is built. The
+# pinned commit (release 9.0.3) is fetched and built once per platform, outside
+# BUILDDIR so `make clean` keeps it. Building only from C and inline assembly
+# needs no assembler besides the compiler.
+FFMPEG_SHA     = 76c070aa057b590b75343e848f8b98b03c496572
+FFMPEG_URL     = https://github.com/FFmpeg/FFmpeg.git
+FFMPEG         = build/ffmpeg/$(FFMPEG_SHA)/$(HOST)-$(PLATFORM)
+FFMPEG_LIBS    = $(FFMPEG)/lib/libavcodec.a $(FFMPEG)/lib/libavutil.a
+FFMPEG_CONFIG  = --cc="$(CC)" --cross-prefix="$(filter-out $(CC),$(CC:%gcc=%))" \
+	--enable-cross-compile --target-os=$(HOST:macos=darwin) --arch=$(PLATFORM) \
+	--extra-cflags="$(EXTRA_CFLAGS)" --extra-ldflags="$(EXTRA_LDFLAGS)" \
+	--enable-pic --disable-x86asm --disable-debug --disable-doc --disable-programs \
+	--disable-autodetect --disable-network --disable-everything --enable-encoder=aac \
+	--disable-avformat --disable-avfilter --disable-avdevice --disable-swscale \
+	--disable-swresample
 
 ifeq ($(STATIC),)
 LDFLAGS += -lcrypto
@@ -187,6 +205,7 @@ RAOP_LIFECYCLE_TEST_DEFINES = \
 	-Draopcl_is_sane=ap2_test_raopcl_is_sane
 RAOP_SESSION_TEST = build/tests/test_raop_session
 ANNOUNCE_TEST = build/tests/test_announce
+AAC_TEST      = build/tests/test_aac_enc
 
 all: directory $(EXECUTABLE)
 
@@ -215,6 +234,23 @@ $(BUILDDIR)/%.c: %.c patches/libraop-%.patch
 $(PATCHED_SOURCES:%=$(BUILDDIR)/%.o): $(BUILDDIR)/%.o: $(BUILDDIR)/%.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(INCLUDE) $< -c -o $@
 
+# The submake gets none of this make's command-line variables: they would
+# override FFmpeg's own.
+$(FFMPEG)/lib/libavcodec.a:
+	rm -rf $(FFMPEG).tmp $(FFMPEG)
+	mkdir -p $(FFMPEG).tmp/src
+	cd $(FFMPEG).tmp/src && git init -q && \
+		git fetch -q --depth 1 $(FFMPEG_URL) $(FFMPEG_SHA) && git checkout -q FETCH_HEAD && \
+		./configure --prefix="$(CURDIR)/$(FFMPEG).tmp/out" $(FFMPEG_CONFIG) && \
+		MAKEFLAGS= $(MAKE) -j$$(getconf _NPROCESSORS_ONLN) install-headers install-libs
+	mv $(FFMPEG).tmp/out $(FFMPEG)
+	rm -rf $(FFMPEG).tmp
+
+$(FFMPEG)/lib/libavutil.a: $(FFMPEG)/lib/libavcodec.a
+
+$(BUILDDIR)/aac_enc.o: CPPFLAGS += -I$(FFMPEG)/include
+$(BUILDDIR)/aac_enc.o: $(FFMPEG)/lib/libavcodec.a
+
 directory:
 	@mkdir -p $(BUILDDIR)
 	@mkdir -p $(BINDIR)
@@ -224,7 +260,7 @@ $(LIBCODECS_PATCHED): $(CODECS)/$(HOST)/$(PLATFORM)/libcodecs.a
 	cp $< $@
 	ar d $@ alac_wrapper.o 2>/dev/null || true
 
-$(EXECUTABLE): $(OBJECTS_ALL) $(LIBCODECS_PATCHED)
+$(EXECUTABLE): $(OBJECTS_ALL) $(LIBCODECS_PATCHED) $(FFMPEG_LIBS)
 	$(CXX) $(OBJECTS_ALL) $(LIBRARY) $(LDFLAGS) -o $@
 
 $(TEST_EXECUTABLE): $(TEST_OBJECTS) $(OPENSSL)/libopenssl.a
@@ -262,8 +298,9 @@ no_sanitizer_report = case "$(1)" in *Sanitizer*|*"runtime error:"*) \
 	printf '%s\n' "$(1)" >&2; false;; esac
 
 test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT_TEST) \
-		$(SESSION_TEST) $(PTP_TEST) $(PEERS_TEST) $(HOST_CLOCK_TEST) $(TEST_EXECUTABLE) \
-		$(RAOP_LIFECYCLE_TEST_EXECUTABLE) $(RAOP_SESSION_TEST) $(ANNOUNCE_TEST)
+		$(SESSION_TEST) $(PTP_TEST) $(PEERS_TEST) $(HOST_CLOCK_TEST) $(OFFSET_TEST) $(NQPTP_TEST) \
+		$(TEST_EXECUTABLE) \
+		$(RAOP_LIFECYCLE_TEST_EXECUTABLE) $(RAOP_SESSION_TEST) $(ANNOUNCE_TEST) $(AAC_TEST)
 	$(TIMELINE_TEST)
 	$(EVENT_TEST)
 	$(IO_TEST)
@@ -274,10 +311,13 @@ test: directory $(EXECUTABLE) $(TIMELINE_TEST) $(EVENT_TEST) $(IO_TEST) $(CLIENT
 	$(PTP_TEST)
 	$(PEERS_TEST)
 	$(HOST_CLOCK_TEST)
+	$(OFFSET_TEST)
+	$(NQPTP_TEST)
 	$(TEST_EXECUTABLE)
 	$(RAOP_LIFECYCLE_TEST_EXECUTABLE)
 	$(RAOP_SESSION_TEST)
 	$(ANNOUNCE_TEST)
+	$(AAC_TEST)
 	python3 tests/mrp_artwork_matrix.py --help >/dev/null
 	@missing_pipe="$$($(EXECUTABLE) --protocol raop \
 		127.0.0.1 2>&1 || true)"; \
@@ -356,6 +396,11 @@ $(ANNOUNCE_TEST): tests/test_announce.c src/announce.c src/announce.h Makefile
 	$(CC) $(TEST_CFLAGS) -Isrc tests/test_announce.c src/announce.c \
 		$(EXTRA_LDFLAGS) -lm -o $@
 
+$(AAC_TEST): tests/test_aac_enc.c src/aac_enc.c src/aac_enc.h $(FFMPEG_LIBS) Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Isrc -I$(FFMPEG)/include tests/test_aac_enc.c src/aac_enc.c \
+		$(FFMPEG_LIBS) $(EXTRA_LDFLAGS) -lpthread -lm -o $@
+
 $(SESSION_TEST): tests/test_ap2_session.c src/ap2_session.c src/ap2_session.h \
 		src/ap2_io.c src/ap2_io.h Makefile
 	@mkdir -p $(dir $@)
@@ -367,17 +412,30 @@ $(SESSION_TEST): tests/test_ap2_session.c src/ap2_session.c src/ap2_session.h \
 
 # ap2_ptp.c binds ephemeral ports and records datagrams instead of sending them.
 # The daemon under test publishes and listens on its own shm object and control
-# port, so a real daemon on the machine is neither touched nor reached.
-PTP_TEST_DEFINES = -DAP2_PTP_SHM_NAME='"/cliairplay-ptp-test"' -DAP2_PTP_CTRL_PORT=9011
-$(PTP_TEST): tests/test_ap2_ptp.c src/ap2_ptp.c src/ap2_ptp.h src/ap2_ptp_peers.c \
-		src/ap2_ptp_peers.h src/ap2_ptp_shm.c src/ap2_ptp_shm.h src/host_clock.c \
-		src/host_clock.h Makefile
+# ports, so a real daemon (or nqptp) on the machine is neither touched nor reached.
+PTP_TEST_DEFINES = -DAP2_PTP_SHM_NAME='"/cliairplay-ptp-test"' -DAP2_PTP_CTRL_PORT=9011 \
+	-DAP2_NQPTP_CTRL_PORT=9012
+$(PTP_TEST): tests/test_ap2_ptp.c src/ap2_ptp.c src/ap2_ptp.h src/ap2_ptp_offset.c \
+		src/ap2_ptp_offset.h src/ap2_ptp_peers.c src/ap2_ptp_peers.h src/ap2_ptp_shm.c \
+		src/ap2_ptp_shm.h src/ap2_nqptp.c src/ap2_nqptp.h src/host_clock.c src/host_clock.h \
+		Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(INCLUDE) $(PTP_TEST_DEFINES) -Dbind=ap2_ptp_test_bind \
 		-Dsendto=ap2_ptp_test_sendto -c src/ap2_ptp.c -o build/tests/ap2_ptp_test.o
 	$(CC) $(TEST_CFLAGS) $(INCLUDE) $(PTP_TEST_DEFINES) tests/test_ap2_ptp.c \
-		build/tests/ap2_ptp_test.o src/ap2_ptp_peers.c src/ap2_ptp_shm.c src/host_clock.c \
-		$(TOOLS)/cross_log.c $(LDFLAGS) -o $@
+		build/tests/ap2_ptp_test.o src/ap2_ptp_offset.c src/ap2_ptp_peers.c src/ap2_ptp_shm.c \
+		src/ap2_nqptp.c src/host_clock.c $(TOOLS)/cross_log.c $(LDFLAGS) -o $@
+
+$(NQPTP_TEST): tests/test_ap2_nqptp.c src/ap2_nqptp.c src/ap2_nqptp.h src/host_clock.c \
+		src/host_clock.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(TEST_CFLAGS) $(INCLUDE) -DAP2_NQPTP_CTRL_PORT=9013 tests/test_ap2_nqptp.c \
+		src/ap2_nqptp.c src/host_clock.c $(TOOLS)/cross_log.c $(LDFLAGS) -o $@
+
+$(OFFSET_TEST): tests/test_ap2_ptp_offset.c src/ap2_ptp_offset.c src/ap2_ptp_offset.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Isrc tests/test_ap2_ptp_offset.c src/ap2_ptp_offset.c \
+		$(EXTRA_LDFLAGS) -o $@
 
 $(PEERS_TEST): tests/test_ap2_ptp_peers.c src/ap2_ptp_peers.c src/ap2_ptp_peers.h \
 		src/ap2_ptp_shm.h Makefile
@@ -438,7 +496,7 @@ $(CLIENT_TEST): build/tests/test_ap2_client_main.o build/tests/ap2_client.o \
 	$(CXX) build/tests/test_ap2_client_main.o build/tests/ap2_client.o \
 		build/tests/cross_ssl.o \
 		$(CLIENT_TEST_OBJECTS) $(LIBCODECS_PATCHED) \
-		$(MDNS)/$(HOST)/$(PLATFORM)/libmdns.a \
+		$(MDNS)/$(HOST)/$(PLATFORM)/libmdns.a $(FFMPEG_LIBS) \
 		$(OPENSSL)/libopenssl.a $(LDFLAGS) -o $@
 
 .PHONY: all directory clean test

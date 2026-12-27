@@ -114,6 +114,7 @@ typedef struct {
     int splice_depth_ms;    /* >0: override the splice receiver-queue depth */
     bool ptp_shared;        /* prefer a shared PTP daemon clock (multi-room) */
     bool buffered;          /* force the buffered audio stream (type 103) */
+    bool aac;               /* send AAC-LC to receivers that can be sent it */
 
     /* Audio format */
     int sample_rate;
@@ -1802,6 +1803,7 @@ static int run_airplay2(cli_config_t *cfg)
         ap2cl_set_splice_depth_ms(client, cfg->splice_depth_ms);
     ap2cl_set_ptp_shared(client, cfg->ptp_shared);
     ap2cl_set_buffered(client, cfg->route.buffered);
+    ap2cl_set_aac(client, cfg->aac);
     ap2cl_set_remote_command_callback(
         client, remote_command_event, NULL);
 
@@ -1868,10 +1870,12 @@ static int run_airplay2(cli_config_t *cfg)
         ap2_format_capabilities_t caps;
         ap2cl_format_capabilities(g_ap2cl, &caps);
         printf("[STATUS] capabilities requested=0x%llx realtime_formats=0x%llx "
-               "realtime_known=%d buffered_formats=0x%llx buffered_known=%d\n",
+               "realtime_known=%d buffered_formats=0x%llx buffered_known=%d "
+               "aac_formats=0x%llx\n",
                (unsigned long long)caps.requested,
                (unsigned long long)caps.realtime_formats, caps.realtime_known ? 1 : 0,
-               (unsigned long long)caps.buffered_formats, caps.buffered_known ? 1 : 0);
+               (unsigned long long)caps.buffered_formats, caps.buffered_known ? 1 : 0,
+               (unsigned long long)caps.aac_formats);
         fflush(stdout);
     }
 
@@ -1905,6 +1909,7 @@ static int run_airplay2(cli_config_t *cfg)
     bool playback_failed = false;
     bool starving = false;
     uint64_t starvation_started = 0;
+    int encoder_tail = 0;         /* silence the encoder is owed at EOF */
     bool input_ended = false;     /* the input stream was fully consumed */
     bool eof_reported = false;
     uint64_t eof_time = 0;
@@ -2084,6 +2089,16 @@ static int run_airplay2(cli_config_t *cfg)
                 if (n == -2) {
                     pthread_mutex_unlock(&g_audio_send_lock);
                     break;
+                }
+                /* An encoder that holds the end of the audio back gets the
+                 * silence that brings it out before the input counts as
+                 * ended. */
+                if (n == -1 && encoder_tail > 0) {
+                    encoder_tail -= AP2_FRAMES_PER_CHUNK;
+                    memset(buf + pad_bytes, 0, (size_t)want);
+                    n = want;
+                } else {
+                    encoder_tail = ap2cl_encoder_tail_frames(g_ap2cl);
                 }
                 if (n == -1) {
                     LOG_INFO("End of AirPlay 2 input stream, draining buffer...");
@@ -2297,7 +2312,7 @@ static void ptp_daemon_signal_handler(int sig)
 
 /* Run `cliairplay --ptp-daemon`: own UDP 319/320, run the shared PTP clock, and
  * serve the control channel until signaled. Returns the process exit code. */
-static int run_ptp_daemon(cli_config_t *cfg)
+static int run_ptp_daemon(cli_config_t *cfg, bool nqptp_compat)
 {
     struct in_addr bind_addr;
     bind_addr.s_addr = INADDR_ANY;
@@ -2324,7 +2339,8 @@ static int run_ptp_daemon(cli_config_t *cfg)
         clock_id = 0;
     }
 
-    return ap2_ptp_run_daemon(bind_addr, (uint64_t)clock_id, &g_ptp_daemon_stop);
+    return ap2_ptp_run_daemon(bind_addr, (uint64_t)clock_id, nqptp_compat,
+                              &g_ptp_daemon_stop);
 }
 
 /* ---- Usage ---- */
@@ -2440,6 +2456,10 @@ static void print_usage(const char *name)
     printf("                             native AP2, RTP over TCP + PTP anchor); else\n");
     printf("                             auto by the SupportsBufferedAudio feature bit.\n");
     printf("                             CLIAIRPLAY_BUFFERED=0|1 overrides both.\n");
+    printf("  --codec <alac|aac>         Codec of a native AP2 stream (default: alac,\n");
+    printf("                             lossless). aac sends AAC-LC at 256 kbit/s on the\n");
+    printf("                             buffered stream, for weak Wi-Fi; a receiver that\n");
+    printf("                             cannot be sent it gets ALAC.\n");
     printf("  --ptp-shared               Prefer a shared PTP daemon clock (multi-room):\n");
     printf("                             read the elected clock from shared memory and do\n");
     printf("                             not bind 319/320 when a daemon is present; else\n");
@@ -2447,7 +2467,10 @@ static void print_usage(const char *name)
     printf("  --ptp-daemon               Run ONLY the shared PTP clock: bind 319/320 once,\n");
     printf("                             publish the elected master to shared memory, and\n");
     printf("                             serve the control channel until signaled. One per\n");
-    printf("                             host; needs root. Takes no host/audio args.\n\n");
+    printf("                             host; needs root. Takes no host/audio args.\n");
+    printf("  --nqptp-compat             With --ptp-daemon: stand in for nqptp so a local\n");
+    printf("                             shairport-sync receives AirPlay 2. Needs\n");
+    printf("                             --clock-offset-ns; exits 3 if UDP 9000 is taken.\n\n");
     printf("Examples:\n");
     printf("  # RAOP command-only session:\n");
     printf("  %s --protocol raop --cmdpipe /tmp/raop-cap 192.168.1.50\n\n", name);
@@ -2482,6 +2505,7 @@ int main(int argc, char *argv[])
 
     bool pairing_mode = false;
     bool ptp_daemon_mode = false;
+    bool nqptp_compat = false;
     bool pair_setup_mode = false;
     bool clock_rate_given = false;
 
@@ -2496,7 +2520,7 @@ int main(int argc, char *argv[])
         {"udn",          required_argument, 0, 'U'},
         {"client-name",  required_argument, 0, 1017},
         {"client-app-id", required_argument, 0, 1018},
-        {"group-uuid",   required_argument, 0, 1019},
+        {"group-uuid",   required_argument, 0, 1021},
         {"samplerate",   required_argument, 0, 'r'},
         {"bitdepth",     required_argument, 0, 'b'},
         {"channels",     required_argument, 0, 'c'},
@@ -2521,6 +2545,7 @@ int main(int argc, char *argv[])
         {"ptp",          no_argument,       0, 1009},
         {"timing",       required_argument, 0, 1014},
         {"buffered",     no_argument,       0, 1010},
+        {"codec",        required_argument, 0, 1020},
         {"ptp-daemon",   no_argument,       0, 1011},
         {"ptp-shared",   no_argument,       0, 1012},
         {"check",        no_argument,       0, 1002},
@@ -2528,6 +2553,7 @@ int main(int argc, char *argv[])
         {"pair-setup",   no_argument,       0, 1013},
         {"clock-offset-ns", required_argument, 0, 1015},
         {"clock-rate-ppb", required_argument, 0, 1016},
+        {"nqptp-compat", no_argument,       0, 1019},
         {"help",         no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
@@ -2561,7 +2587,7 @@ int main(int argc, char *argv[])
         case 'U': cfg.udn = optarg; break;
         case 1017: cfg.client_name = optarg; break;
         case 1018: cfg.client_app_id = optarg; break;
-        case 1019: cfg.group_uuid = optarg; break;
+        case 1021: cfg.group_uuid = optarg; break;
         case 'r': cfg.sample_rate = atoi(optarg); break;
         case 'b': cfg.bit_depth = atoi(optarg); break;
         case 'c': cfg.channels = atoi(optarg); break;
@@ -2585,9 +2611,17 @@ int main(int argc, char *argv[])
         case 1008: cfg.publish_ip = optarg; break;
         case 1009: cfg.ptp = true; break;
         case 1010: cfg.buffered = true; break;
+        case 1020:
+            cfg.aac = strcmp(optarg, "aac") == 0;
+            if (!cfg.aac && strcmp(optarg, "alac") != 0) {
+                fprintf(stderr, "Unknown codec: %s\n", optarg);
+                return 1;
+            }
+            break;
         case 1011: ptp_daemon_mode = true; break;
         case 1013: pair_setup_mode = true; break;
         case 1012: cfg.ptp_shared = true; break;
+        case 1019: nqptp_compat = true; break;
         case 1015: {
             char *end = NULL;
             errno = 0;
@@ -2696,7 +2730,7 @@ int main(int argc, char *argv[])
     /* PTP daemon mode: no host; run the shared clock until signaled.
      * MA starts one of these per host for multi-room AirPlay 2 (see README). */
     if (ptp_daemon_mode) {
-        int rc = run_ptp_daemon(&cfg);
+        int rc = run_ptp_daemon(&cfg, nqptp_compat);
         netsock_close();
         cross_ssl_free();
         return rc;

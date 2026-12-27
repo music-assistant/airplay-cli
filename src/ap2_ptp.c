@@ -43,7 +43,9 @@
 #include "../libraop/crosstools/src/cross_net.h"
 #include "../libraop/src/raop_client.h"
 #include "cross_log.h"
+#include "ap2_nqptp.h"
 #include "ap2_ptp.h"
+#include "ap2_ptp_offset.h"
 #include "ap2_ptp_peers.h"
 #include "ap2_ptp_shm.h"
 #include "host_clock.h"
@@ -117,15 +119,6 @@ extern log_level *loglevel;
 
 /* ---- BMCA / slave tuning ---- */
 
-/* Offset smoothing: fold each new local->master sample as an EMA with gain
- * 1/PTP_OFFSET_EMA_DIV, but SNAP straight to the sample when it steps by more
- * than PTP_OFFSET_SNAP_NS (first lock, or a clock reset) so we track rather
- * than crawl. The offset is dominated by userspace-timestamping jitter of a
- * few tens of microseconds, well under the SNAP threshold, so the EMA filters
- * that jitter while the SNAP catches genuine steps. */
-#define PTP_OFFSET_EMA_DIV     8
-#define PTP_OFFSET_SNAP_NS     1000000LL          /* 1 ms */
-
 /* Revert to grandmaster if the elected peer stops announcing for this long
  * (3x the 1 s announce interval, so a couple of dropped Announces don't flap). */
 #define PTP_PEER_SILENCE_NS    3000000000ULL      /* 3 s */
@@ -151,9 +144,12 @@ _Static_assert(PTP_MAX_FOLLOW == AP2_PTP_SHM_MAX_FOLLOW,
 struct ptp_follow {
     struct in_addr addr;            /* s_addr == 0: free slot */
     bool have_clock;                /* an Announce named its grandmaster */
-    bool have_offset;               /* >= 1 offset sample folded in */
     uint64_t clock_id;              /* its grandmasterIdentity (timeline id) */
-    int64_t offset_ns;              /* local -> its clock (add to local ns) */
+    struct ap2_ptp_offset offset;   /* local -> its clock */
+    uint64_t lock_ns;               /* local ns of its first offset sample; 0: none yet */
+    uint64_t sync_origin_ns;        /* its clock's time in the last Sync */
+    uint16_t sync_seq;              /* and that Sync's sequence id */
+    bool stopped;                   /* its clock stands still */
     uint64_t last_ns;               /* local ns of its last Announce/Sync */
     bool pending_sync_valid;        /* two-step Sync awaiting its Follow_Up */
     uint16_t pending_sync_seq;
@@ -233,8 +229,7 @@ struct ap2_ptp_ctx {
     bool unicast_granted;           /* a peer negotiated unicast PTP via Signaling */
     bool peer_kick;                 /* send timing immediately after peer registration */
     uint64_t master_clock_id;       /* elected GM identity (peer's grandmasterIdentity when slaving) */
-    int64_t master_offset_ns;       /* smoothed local->master offset (add to local for master time) */
-    bool have_offset;               /* at least one offset sample folded in */
+    struct ap2_ptp_offset master_offset; /* local -> master (add to local for master time) */
     bool have_peer;                 /* at least one peer Announce parsed */
     struct ptp_dataset best_peer;   /* most recent competing dataset */
     uint64_t last_peer_announce_ns; /* local ns of the most recent peer Announce (silence detect) */
@@ -748,23 +743,6 @@ static int ptp_dataset_compare(const struct ptp_dataset *a, const struct ptp_dat
     return 0;
 }
 
-/* Fold one local->master offset sample in: snap on a step, EMA on jitter. */
-static void ptp_apply_offset_sample(struct ap2_ptp_ctx *ctx, int64_t raw_offset)
-{
-    pthread_mutex_lock(&ctx->lock);
-    if (!ctx->have_offset) {
-        ctx->master_offset_ns = raw_offset;
-        ctx->have_offset = true;
-    } else {
-        int64_t delta = raw_offset - ctx->master_offset_ns;
-        if (delta > PTP_OFFSET_SNAP_NS || delta < -PTP_OFFSET_SNAP_NS)
-            ctx->master_offset_ns = raw_offset;
-        else
-            ctx->master_offset_ns += delta / PTP_OFFSET_EMA_DIV;
-    }
-    pthread_mutex_unlock(&ctx->lock);
-}
-
 /* ---- followed receivers ---- */
 
 /* Lock held. Return the follow slot for `addr`, creating one when the address
@@ -788,22 +766,6 @@ static struct ptp_follow *ptp_follow_slot(struct ap2_ptp_ctx *ctx, struct in_add
     return free_slot;
 }
 
-/* Lock held. Fold one local->peer offset sample into a follow slot (same
- * snap/EMA policy as the BMCA slave path). */
-static void ptp_follow_fold_offset(struct ptp_follow *f, int64_t raw_offset)
-{
-    if (!f->have_offset) {
-        f->offset_ns = raw_offset;
-        f->have_offset = true;
-        return;
-    }
-    int64_t delta = raw_offset - f->offset_ns;
-    if (delta > PTP_OFFSET_SNAP_NS || delta < -PTP_OFFSET_SNAP_NS)
-        f->offset_ns = raw_offset;
-    else
-        f->offset_ns += delta / PTP_OFFSET_EMA_DIV;
-}
-
 /* Announce from a followed receiver: record its grandmaster identity and
  * keep BMCA out of it (we stay grandmaster for everyone else). Returns true
  * when the sender is followed. */
@@ -817,7 +779,7 @@ static bool ptp_follow_announce(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int
     bool first = !f->have_clock;
     if (ptp_parse_announce(buf, n, &peer)) {
         if (f->have_clock && f->clock_id != peer.grandmaster_identity) {
-            f->have_offset = false;       /* new timeline: re-acquire */
+            f->offset.valid = false;      /* new timeline: re-acquire */
             f->pending_sync_valid = false;
         }
         f->clock_id = peer.grandmaster_identity;
@@ -830,6 +792,32 @@ static bool ptp_follow_announce(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int
         LOG_INFO("[PTP] Following receiver %s clock gm=%016" PRIx64 " (its Announce)",
                  srcip, cid);
     return true;
+}
+
+/* Lock held. Fold one Sync into a followed clock: origin_ns is the clock's time in
+ * it, corr_ns its correction, rx_ns our time when it arrived, own_clock whether the
+ * peer is its own grandmaster. Returns true when this gave the clock its first offset. */
+static bool ptp_follow_sample(struct ptp_follow *f, uint16_t seq, uint64_t origin_ns,
+                              int64_t corr_ns, uint64_t rx_ns, bool own_clock)
+{
+    bool same_time = origin_ns == f->sync_origin_ns;
+    if (same_time && seq == f->sync_seq) return false;   /* a duplicate */
+    f->sync_origin_ns = origin_ns;
+    f->sync_seq = seq;
+
+    /* A paused iPhone stops its clock, not its Syncs. The filter would take the
+     * time lost that way for late Syncs, so it starts over when the clock runs
+     * again. A peer that relays another grandmaster may repeat a time. */
+    bool had = f->offset.valid;
+    bool was_stopped = f->stopped;
+    f->stopped = same_time && own_clock;
+    if (f->stopped || was_stopped) f->offset.valid = false;
+    ap2_ptp_offset_fold(&f->offset, (int64_t)origin_ns + corr_ns - (int64_t)rx_ns, rx_ns);
+
+    /* Not renewed on a new grandmaster, as in nqptp: shairport-sync plays
+     * nothing for the first 400 ms of a clock. */
+    if (!f->lock_ns) f->lock_ns = rx_ns;
+    return !had;
 }
 
 /* Sync / Follow_Up from a followed receiver: its clock is the master for the
@@ -848,6 +836,9 @@ static bool ptp_follow_sync(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int n,
     struct ptp_follow *f = ptp_follow_slot(ctx, src, false);
     if (!f) { pthread_mutex_unlock(&ctx->lock); return false; }
     bool locked_now = false;
+    uint64_t src_clock = 0;
+    for (int i = 0; i < 8; i++) src_clock = (src_clock << 8) | buf[20 + i];
+    bool own_clock = src_clock == f->clock_id;
     f->last_ns = rx_ns;
     if (!follow_up) {
         if (flags & PTP_FLAG_TWO_STEP) {
@@ -856,18 +847,14 @@ static bool ptp_follow_sync(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int n,
             f->pending_sync_rx_ns = rx_ns;
             f->pending_sync_corr_ns = corr;
         } else {
-            bool had = f->have_offset;
-            ptp_follow_fold_offset(f, (int64_t)t1 + corr - (int64_t)rx_ns);
-            locked_now = !had;
+            locked_now = ptp_follow_sample(f, seq, t1, corr, rx_ns, own_clock);
         }
     } else if (f->pending_sync_valid && f->pending_sync_seq == seq) {
         f->pending_sync_valid = false;
-        bool had = f->have_offset;
-        ptp_follow_fold_offset(f, (int64_t)t1 + f->pending_sync_corr_ns + corr
-                                  - (int64_t)f->pending_sync_rx_ns);
-        locked_now = !had;
+        locked_now = ptp_follow_sample(f, seq, t1, f->pending_sync_corr_ns + corr,
+                                       f->pending_sync_rx_ns, own_clock);
     }
-    int64_t off = f->offset_ns;
+    int64_t off = f->offset.ns;
     uint64_t cid = f->clock_id;
     pthread_mutex_unlock(&ctx->lock);
     if (locked_now)
@@ -876,18 +863,32 @@ static bool ptp_follow_sync(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int n,
     return true;
 }
 
-/* Lock held. Followed clock for `addr` (a stream's own receiver), if locked. */
+/* Lock held. Followed clock for `addr` (a stream's own receiver, or an NQPTP
+ * client's sender), if locked. */
 static bool ptp_follow_lookup(struct ap2_ptp_ctx *ctx, struct in_addr addr,
-                              uint64_t *clock_id, int64_t *offset_ns)
+                              uint64_t *clock_id, int64_t *offset_ns, uint64_t *lock_ns)
 {
     for (int i = 0; i < PTP_MAX_FOLLOW; i++) {
         struct ptp_follow *f = &ctx->follow[i];
-        if (f->addr.s_addr != addr.s_addr || !f->have_clock || !f->have_offset) continue;
+        if (f->addr.s_addr != addr.s_addr || !f->have_clock || !f->offset.valid) continue;
         if (clock_id) *clock_id = f->clock_id;
-        if (offset_ns) *offset_ns = f->offset_ns;
+        if (offset_ns) *offset_ns = f->offset.ns;
+        if (lock_ns) *lock_ns = f->lock_ns;
         return true;
     }
     return false;
+}
+
+bool ap2_ptp_follow_clock(struct ap2_ptp_ctx *ctx, struct in_addr addr, uint64_t *clock_id,
+                          int64_t *offset_ns, uint64_t *lock_ns)
+{
+    if (!ctx) return false;
+    pthread_mutex_lock(&ctx->lock);
+    struct ptp_follow *f = ptp_follow_slot(ctx, addr, false);
+    if (f && (!ptp_follow_lookup(ctx, addr, clock_id, offset_ns, lock_ns) || f->stopped))
+        *clock_id = 0;
+    pthread_mutex_unlock(&ctx->lock);
+    return f != NULL;
 }
 
 /* Lock held. Is `addr` a followed receiver? */
@@ -971,7 +972,7 @@ static void ptp_handle_announce(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int
     if (!now_gm && was_gm) {
         /* Just started slaving: drop any stale lock so the offset re-acquires
          * against the new master rather than smoothing from zero. */
-        ctx->have_offset = false;
+        ctx->master_offset.valid = false;
         ctx->pending_sync_valid = false;
     }
     pthread_mutex_unlock(&ctx->lock);
@@ -1017,7 +1018,9 @@ static void ptp_handle_sync(struct ap2_ptp_ctx *ctx, const uint8_t *buf, int n, 
     }
     if (n < PTP_HDR_LEN + 10) return;
     uint64_t t1 = ptp_read_ts(buf + PTP_HDR_LEN);
-    ptp_apply_offset_sample(ctx, (int64_t)t1 + corr_ns - (int64_t)rx_ns);
+    pthread_mutex_lock(&ctx->lock);
+    ap2_ptp_offset_fold(&ctx->master_offset, (int64_t)t1 + corr_ns - (int64_t)rx_ns, rx_ns);
+    pthread_mutex_unlock(&ctx->lock);
     LOG_DEBUG("[PTP] slave offset (one-step) seq=%u t1=%" PRIu64 " t2=%" PRIu64,
               seq, t1, rx_ns);
 }
@@ -1044,7 +1047,9 @@ static void ptp_handle_follow_up(struct ap2_ptp_ctx *ctx, const uint8_t *buf, in
     if (!matched) return;
 
     int64_t offset = (int64_t)t1 + corr_sync + corr_fup - (int64_t)t2;
-    ptp_apply_offset_sample(ctx, offset);
+    pthread_mutex_lock(&ctx->lock);
+    ap2_ptp_offset_fold(&ctx->master_offset, offset, t2);
+    pthread_mutex_unlock(&ctx->lock);
     LOG_DEBUG("[PTP] slave offset seq=%u t1=%" PRIu64 " t2=%" PRIu64 " corr=%" PRId64
               " -> off=%" PRId64 "ns", seq, t1, t2, corr_sync + corr_fup, offset);
 }
@@ -1139,7 +1144,7 @@ static void *ptp_thread_func(void *arg)
             ctx->is_grandmaster = true;
             ctx->master_clock_id = ctx->clock_id;
             ctx->have_peer = false;
-            ctx->have_offset = false;
+            ctx->master_offset.valid = false;
             ctx->pending_sync_valid = false;
             reclaimed = true;
         }
@@ -1420,8 +1425,7 @@ bool ap2_ptp_engine_start(struct ap2_ptp_ctx *ctx, struct in_addr bind_addr,
     if (device_ip && ctx->npeers == 0) ctx->peers[ctx->npeers++] = strdup(device_ip);
     ctx->is_grandmaster = true;
     ctx->master_clock_id = ctx->clock_id;
-    ctx->master_offset_ns = 0;
-    ctx->have_offset = false;
+    ctx->master_offset = (struct ap2_ptp_offset){0};
     ctx->have_peer = false;
     ctx->pending_sync_valid = false;
     pthread_mutex_unlock(&ctx->lock);
@@ -1493,7 +1497,7 @@ void ap2_ptp_engine_settle(struct ap2_ptp_ctx *ctx, int timeout_ms)
         pthread_mutex_lock(&ctx->lock);
         /* A coherent decision: either a peer appeared and we out-ranked it, or
          * we are slaving to it and have locked at least one offset sample. */
-        bool decided = ctx->have_peer && (ctx->is_grandmaster || ctx->have_offset);
+        bool decided = ctx->have_peer && (ctx->is_grandmaster || ctx->master_offset.valid);
         pthread_mutex_unlock(&ctx->lock);
         if (decided) break;
         usleep(10000);   /* 10 ms poll */
@@ -1502,7 +1506,7 @@ void ap2_ptp_engine_settle(struct ap2_ptp_ctx *ctx, int timeout_ms)
     pthread_mutex_lock(&ctx->lock);
     LOG_INFO("[PTP] BMCA settled: %s, timeline=%016" PRIx64 "%s",
              ctx->is_grandmaster ? "GRANDMASTER" : "SLAVE", ctx->master_clock_id,
-             (!ctx->is_grandmaster && ctx->have_offset) ? " (offset locked)" :
+             (!ctx->is_grandmaster && ctx->master_offset.valid) ? " (offset locked)" :
              (ctx->have_peer ? "" : " (no peer seen)"));
     pthread_mutex_unlock(&ctx->lock);
 }
@@ -1527,7 +1531,7 @@ static bool ptp_own_followed_clock(struct ap2_ptp_ctx *ctx, uint64_t *clock_id,
         return false;
     }
     pthread_mutex_lock(&ctx->lock);
-    bool ok = ptp_follow_lookup(ctx, ctx->own_receiver, clock_id, offset_ns);
+    bool ok = ptp_follow_lookup(ctx, ctx->own_receiver, clock_id, offset_ns, NULL);
     pthread_mutex_unlock(&ctx->lock);
     return ok;
 }
@@ -1563,7 +1567,7 @@ uint64_t ap2_ptp_master_now_ns(struct ap2_ptp_ctx *ctx)
         return (uint64_t)((int64_t)local + off);
     }
     pthread_mutex_lock(&ctx->lock);
-    int64_t off = ctx->is_grandmaster ? 0 : ctx->master_offset_ns;
+    int64_t off = ctx->is_grandmaster ? 0 : ctx->master_offset.ns;
     pthread_mutex_unlock(&ctx->lock);
     return (uint64_t)((int64_t)local + off);
 }
@@ -1756,8 +1760,8 @@ static void daemon_fill_sample(struct ap2_ptp_ctx *ctx, uint64_t start_ns,
     pthread_mutex_lock(&ctx->lock);
     bool gm = ctx->is_grandmaster;
     uint64_t cid = gm ? ctx->clock_id : ctx->master_clock_id;
-    int64_t off = gm ? 0 : ctx->master_offset_ns;
-    bool locked = gm ? true : ctx->have_offset;
+    int64_t off = gm ? 0 : ctx->master_offset.ns;
+    bool locked = gm ? true : ctx->master_offset.valid;
     pthread_mutex_unlock(&ctx->lock);
 
     memset(out, 0, sizeof(*out));
@@ -1773,8 +1777,8 @@ static void daemon_fill_sample(struct ap2_ptp_ctx *ctx, uint64_t start_ns,
         if (!f->addr.s_addr || !f->have_clock) continue;
         out->follow[i].ip = f->addr.s_addr;
         out->follow[i].clock_id = f->clock_id;
-        out->follow[i].offset = f->offset_ns;
-        out->follow[i].flags = f->have_offset ? AP2_PTP_SHM_F_FOLLOW_LOCKED : 0u;
+        out->follow[i].offset = f->offset.ns;
+        out->follow[i].flags = f->offset.valid ? AP2_PTP_SHM_F_FOLLOW_LOCKED : 0u;
     }
     pthread_mutex_unlock(&ctx->lock);
 }
@@ -1867,42 +1871,99 @@ static void daemon_handle_ctrl(int sock, struct ap2_ptp_peers *ps, struct ptp_fo
     sendto(sock, ack, an, 0, (struct sockaddr *)&src, sl);
 }
 
-int ap2_ptp_run_daemon(struct in_addr bind_addr, uint64_t clock_id,
+struct daemon_peers {
+    struct ap2_ptp_peers *ps;
+    struct ptp_followed *fl;
+    struct ap2_ptp_ctx *ctx;
+};
+
+/* An NQPTP client's sender is an ownerless followed registration. */
+static bool daemon_nqptp_follow(void *ud, struct in_addr ip, bool on)
+{
+    struct daemon_peers *d = ud;
+    char s[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &ip, s, sizeof(s));
+    bool ok = on ? ap2_ptp_peers_add(d->ps, s, 0, true) : ap2_ptp_peers_release(d->ps, s);
+    if (ok) peerset_apply(d->ps, d->fl, d->ctx);
+    return ok;
+}
+
+static bool daemon_nqptp_clock(void *ud, struct in_addr ip, struct ap2_nqptp_clock *out)
+{
+    struct daemon_peers *d = ud;
+    return ap2_ptp_follow_clock(d->ctx, ip, &out->clock_id, &out->offset_ns, &out->lock_ns);
+}
+
+int ap2_ptp_run_daemon(struct in_addr bind_addr, uint64_t clock_id, bool nqptp_compat,
                        volatile bool *stop)
 {
+    int64_t clock_offset_ns = 0;
+    if (nqptp_compat && !host_clock_offset_ns(&clock_offset_ns)) {
+        /* clients read the raw clock */
+        LOG_ERROR("[PTP] daemon: NQPTP compatibility needs --clock-offset-ns");
+        return AP2_PTP_DAEMON_EXIT_ERROR;
+    }
+
     struct ap2_ptp_ctx *ctx = ap2_ptp_create();
-    if (!ctx) { LOG_ERROR("[PTP] daemon: cannot create context"); return 1; }
+    if (!ctx) {
+        LOG_ERROR("[PTP] daemon: cannot create context");
+        return AP2_PTP_DAEMON_EXIT_ERROR;
+    }
     if (clock_id) ap2_ptp_set_clock_id(ctx, clock_id);
+
+    struct ap2_ptp_peers ps = {0};
+    struct ptp_followed followed = {0};
+    struct daemon_peers dp = {.ps = &ps, .fl = &followed, .ctx = ctx};
+    struct ap2_nqptp nq = {.sock4 = -1, .sock6 = -1};
+    if (nqptp_compat) {
+        const struct ap2_nqptp_ops ops = {
+            .ud = &dp, .follow = daemon_nqptp_follow, .clock = daemon_nqptp_clock,
+        };
+        int err = ap2_nqptp_open(&nq, &ops, clock_offset_ns, host_clock_rate_ppb());
+        if (err == EADDRINUSE) {
+            LOG_ERROR("[PTP] daemon: UDP %d is taken, probably by nqptp; stop it or "
+                      "run without --nqptp-compat", AP2_NQPTP_CTRL_PORT);
+            ap2_ptp_destroy(ctx);
+            return AP2_PTP_DAEMON_EXIT_NQPTP;
+        }
+        if (err) {
+            LOG_ERROR("[PTP] daemon: cannot open the NQPTP control port: %s", strerror(err));
+            ap2_ptp_destroy(ctx);
+            return AP2_PTP_DAEMON_EXIT_ERROR;
+        }
+    }
 
     struct ap2_ptp_shm_writer w;
     if (!ap2_ptp_shm_writer_open(&w)) {
+        ap2_nqptp_close(&nq);
         ap2_ptp_destroy(ctx);
-        return 1;
+        return AP2_PTP_DAEMON_EXIT_ERROR;
     }
 
     int ctrl = ap2_ptp_ctrl_server_open();
     if (ctrl < 0) {
         LOG_ERROR("[PTP] daemon: control channel unavailable (another daemon running?)");
+        ap2_nqptp_close(&nq);
         ap2_ptp_shm_writer_close(&w);
         ap2_ptp_destroy(ctx);
-        return 1;
+        return AP2_PTP_DAEMON_EXIT_ERROR;
     }
 
     if (!ap2_ptp_engine_start(ctx, bind_addr, NULL)) {
         LOG_ERROR("[PTP] daemon: cannot bind UDP 319/320 (run as root / grant "
                   "CAP_NET_BIND_SERVICE). Multi-room PTP sync is unavailable.");
         close(ctrl);
+        ap2_nqptp_close(&nq);
         ap2_ptp_shm_writer_close(&w);
         ap2_ptp_destroy(ctx);
-        return 2;
+        return AP2_PTP_DAEMON_EXIT_PTP;
     }
 
     uint64_t start_ns = ap2_ptp_now_ns(ctx);
-    struct ap2_ptp_peers ps = {0};
-    struct ptp_followed followed = {0};
     uint64_t next_reap_ns = daemon_monotonic_ns() + PTP_DAEMON_REAP_NS;
-    LOG_INFO("[PTP] daemon up: engine on 319/320, clock in %s, control on %s:%d",
-             AP2_PTP_SHM_NAME, AP2_PTP_CTRL_ADDR, AP2_PTP_CTRL_PORT);
+    LOG_INFO("[PTP] daemon up: engine on 319/320, clock in %s, control on %s:%d, nqptp=%s",
+             AP2_PTP_SHM_NAME, AP2_PTP_CTRL_ADDR, AP2_PTP_CTRL_PORT,
+             nqptp_compat ? "on" : "off");
 
     /* Publish immediately so an early-attaching stream sees a live sample. */
     struct ap2_ptp_shm_sample sample;
@@ -1910,10 +1971,16 @@ int ap2_ptp_run_daemon(struct in_addr bind_addr, uint64_t clock_id,
     ap2_ptp_shm_publish(&w, sample);
 
     while (!*stop) {
-        struct pollfd pfd = {.fd = ctrl, .events = POLLIN};
-        int pr = poll(&pfd, 1, 100);   /* ~10 Hz publish cadence */
-        if (pr > 0 && (pfd.revents & POLLIN))
+        struct pollfd pfd[3] = {
+            {.fd = ctrl, .events = POLLIN},
+            {.fd = nq.sock4, .events = POLLIN},   /* poll() skips fd -1 */
+            {.fd = nq.sock6, .events = POLLIN},
+        };
+        int pr = poll(pfd, 3, 100);   /* ~10 Hz publish cadence */
+        if (pr > 0 && (pfd[0].revents & POLLIN))
             daemon_handle_ctrl(ctrl, &ps, &followed, ctx);
+        for (int i = 1; pr > 0 && i < 3; i++)
+            if (pfd[i].revents & POLLIN) ap2_nqptp_receive(&nq, pfd[i].fd, ap2_ptp_now_ns(ctx));
         uint64_t now = daemon_monotonic_ns();
         if (now >= next_reap_ns) {
             next_reap_ns = now + PTP_DAEMON_REAP_NS;
@@ -1922,9 +1989,11 @@ int ap2_ptp_run_daemon(struct in_addr bind_addr, uint64_t clock_id,
         }
         daemon_fill_sample(ctx, start_ns, &sample);
         ap2_ptp_shm_publish(&w, sample);
+        if (nqptp_compat) ap2_nqptp_tick(&nq, ap2_ptp_now_ns(ctx));
     }
 
     LOG_INFO("[PTP] daemon shutting down");
+    ap2_nqptp_close(&nq);
     close(ctrl);
     ap2_ptp_shm_writer_close(&w);
     ap2_ptp_destroy(ctx);

@@ -118,8 +118,8 @@ Connect sequence (`ap2_native_connect()`):
    with an empty body, before the stream SETUP; this matches the order used
    by Apple senders and owntone, and some third-party receivers render
    silence without it (§11). The stream SETUP is a `streams` array entry:
-   `type` 96, `audioFormat` (§7), `ct=2` (ALAC), `spf=352`, `shk` (the
-   32-byte audio key), our `controlPort` and `dataPort`,
+   `type` 96, `audioFormat` (§7), `ct=2` (ALAC; 4 is AAC), `spf=352` (1024
+   for AAC), `shk` (the 32-byte audio key), our `controlPort` and `dataPort`,
    `latencyMin`/`latencyMax`. The response is parsed **by key** with a real
    binary-plist reader (`ap2_bplist`) — receivers typically serialize
    `controlPort` before `dataPort`, so positional parsing would send audio to
@@ -258,8 +258,10 @@ authority. The engine (`ap2_ptp.c`) implements:
 - **Delay_Resp** (E2E, used by Sonos) and **Pdelay_Resp + Follow_Up** (peer
   delay) responders, unicast to the requester.
 - **Hold-grandmaster** — full BMCA and slave machinery exist (announce
-  parsing, dataset comparison, EMA-smoothed offset tracking with a 1 ms snap,
-  3 s peer-silence reversion), but by default the engine records a competing
+  parsing, dataset comparison, offset tracking (`ap2_ptp_offset.c`, shared
+  with followed receivers: it follows the least delayed Syncs, since over
+  Wi-Fi a Sync is often tens of ms late), 3 s peer-silence reversion), but by
+  default the engine records a competing
   Announce without surrendering the timeline. Receivers only follow masters
   from the SETPEERS timing-peer list — i.e. us — so giving up the timeline
   mutes them. The BMCA/slave path remains for diagnostics and the synthetic
@@ -275,8 +277,9 @@ grandmaster — but MA spawns one cliairplay per device. The split
   once (privileged: root or `CAP_NET_BIND_SERVICE`; exits with code 2 when it
   cannot bind), publishes the elected clock to POSIX shm `/cliairplay-ptp`
   and serves the control channel until SIGINT/SIGTERM. The shm sample carries
-  the master clock ID and the local→master offset on the shared
-  CLOCK_REALTIME timebase, in a version-stamped, lock-free double buffer
+  the master clock ID and the local→master offset on the shared host clock
+  (`host_clock.h`: the raw monotonic clock plus `--clock-offset-ns`, or
+  CLOCK_REALTIME without it), in a version-stamped, lock-free double buffer
   (writer fills `main`, barrier, copies to `secondary`; readers accept a
   snapshot only when both halves match byte-for-byte).
 - **Control channel** — localhost UDP `127.0.0.1:9010` (deliberately not
@@ -285,10 +288,12 @@ grandmaster — but MA spawns one cliairplay per device. The split
   probe, `Q <ip>` query the receiver's clock-exchange streak (§6, clock
   readiness); nqptp's `T`/`B`/`E`/`P` are accepted, with `T` treated as an
   additive register (each stream registers its own receiver; the daemon
-  aggregates). Registrations carry the stream's pid (`pid=<n>`) and the
-  daemon drops them once that pid is gone, so a stream the server kills
-  without a clean teardown does not keep its receiver in the peer set; freed
-  slots are reused.
+  aggregates). This is not nqptp's interface: shairport-sync's messages
+  start with its interface name and are served on 9000 instead (§5a).
+  Registrations carry the stream's pid (`pid=<n>`) and the daemon drops them
+  once that pid is gone, so a stream the server kills without a clean
+  teardown does not keep its receiver in the peer set; freed slots are
+  reused.
 - **Streams with `--ptp-shared`** — probe the daemon, attach the shm
   read-only, register their receiver IP, and use the published clock for the
   SETUP `timingPeerInfo.ClockID` and the realtime sync packets — without
@@ -318,8 +323,8 @@ grandmaster — but MA spawns one cliairplay per device. The split
   the shm sample (layout v4, one per timing peer); a stream picks the entry
   for its own registered receiver, so
   `ap2_ptp_master_clock_id()`/`ap2_ptp_master_now_ns()` and with them the
-  realtime sync packets and the START anchor (shifted from host
-  CLOCK_REALTIME into the followed timeline) are per receiver. They answer
+  realtime sync packets and the START anchor (shifted from the
+  host clock into the followed timeline) are per receiver. They answer
   in our clock until the followed clock has locked, so on a switch
   mid-session the timeline's clock changes under a running stream: the next
   sync packet freezes the anchor line (§6) afresh in the new clock. The
@@ -333,6 +338,35 @@ grandmaster — but MA spawns one cliairplay per device. The split
   its own clock or stays silent. The engine logs that once per streak
   (`Receiver <ip> probes our clock ... but keeps announcing its own
   grandmaster`); nothing acts on it.
+
+## 5a. NQPTP compatibility (`--nqptp-compat`)
+
+shairport-sync follows its sender's clock through nqptp, which needs 319/320
+too. With `--nqptp-compat` the daemon serves nqptp's client interface itself
+(`ap2_nqptp.c`, SMI version 11). Off by default.
+
+- **Interface**: `"<smi> T [<ip> ...]"` / `B` / `E` / `P` datagrams to
+  `localhost:9000` (v4 and v6); the clock is the shm object `<smi>`
+  (`struct ap2_nqptp_smi`), created on first use.
+- **Following**: `T <ip>` adds an ownerless followed registration for the
+  first ip, so the engine follows it like a §5 followed receiver and never
+  serves it our grandmaster. It is released `AP2_NQPTP_STOP_GRACE_NS` after a
+  stop (`E`, or `T` without `B`), since a Mac may also be one of our speakers;
+  `B` re-follows. A client that dies while playing says neither, so its sender
+  is also released `AP2_NQPTP_LOST_NS` after it was last heard.
+  IPv6 senders read "no clock".
+- **Clock domain**: clients read the raw clock, the engine runs on the host
+  clock, so `--clock-offset-ns` is required. `ap2_nqptp_to_client_clock()`
+  converts back, undoing the offset and any `--clock-rate-ppb`.
+  `master_clock_start_time` is the first offset sample of the sender, kept
+  when its grandmaster changes: shairport-sync plays nothing for the first
+  400 ms of a clock. `clock_change_offset` is old − new offset, per client.
+  A sender whose clock stands still (an iPhone, some 30 s into a pause: its
+  Syncs go on with one and the same time) reads "no clock".
+- **Lifecycle**: clients map their object once, so an existing object is
+  reused, never replaced, and is left in place ("no clock") on exit. New
+  objects are renamed into place, never visible before full size.
+- **Exit code 3**: UDP 9000 is taken (a real nqptp).
 
 ## 6. Timing and the start contract
 
@@ -775,7 +809,8 @@ refused.
 
 ## 7. Audio wire formats
 
-All AirPlay 2 audio is ALAC, 352 frames per chunk. `audioFormat` codes:
+AirPlay 2 audio is ALAC, 352 frames per packet, unless the caller asks for
+AAC-LC (below), 1024 frames per packet. `audioFormat` codes:
 
 | Code | Format |
 |---|---|
@@ -783,10 +818,41 @@ All AirPlay 2 audio is ALAC, 352 frames per chunk. `audioFormat` codes:
 | 0x100000 | ALAC 48000/16/2 |
 | 0x80000 | ALAC 44100/24/2 |
 | 0x200000 | ALAC 48000/24/2 |
+| 0x400000 | AAC-LC 44100/2 |
+| 0x800000 | AAC-LC 48000/2 |
 
 24-bit input arrives as s32le and is truncated to packed s24 for the encoder
 (`alac_ext.cpp` replaces libcodecs' encoder, whose 24-bit path is broken).
 Hi-res rides the realtime stream.
+
+**AAC-LC** (`--codec aac`, 256 kbit/s, raw access units without ADTS headers)
+exists on the buffered stream (§9) only. A receiver is sent it when all of this
+holds, and gets its ALAC stream otherwise:
+
+- the session is stereo and native, with PTP timing;
+- the `bufferStream` table in its `/info` lists AAC-LC at the session's rate;
+- it qualifies for the buffered stream (§9), or is a HomePod
+  (`AudioAccessory*`): those play AAC on it while their ALAC goes realtime. An
+  Apple TV lists AAC there as well, but accepts the stream and stays silent.
+
+`aac_enc.c` wraps FFmpeg's native encoder. It sits behind the mixing, so the
+audio loop, announcements and pacing keep working in 352-frame chunks of PCM
+and only the packets are 1024 frames long. The encoder's delay is one packet
+(1024 frames), taken off in the RTP timestamp: a packet is stamped with the
+audio it decodes to, so AAC and ALAC members of a group sound together. The
+first packet of a stream is therefore stamped one packet before the anchor;
+it primes the decoder. The encoder overlaps neighbouring packets, so it starts
+afresh at every jump of the RTP head (every re-anchor makes one): nothing from
+before a cut is left to come out after it. A held pause makes no jump and
+continues the stream. At the end of the input the audio loop adds 70 ms of
+silence, which brings the last of the audio out of the encoder.
+
+It is for a link that is too slow for ALAC: measured on a HomePod and a Sonos
+Port, ALAC of about 1 Mbit/s breaks up from 900 kbit/s down while AAC still
+plays at 320. Random packet loss alone is no reason to pick it on a HomePod,
+whose realtime ALAC stream recovers lost packets better than TCP does. AAC
+packets are so few that TCP repairs repeated loss by timeout, so on Linux the
+data connection sets `TCP_THIN_LINEAR_TIMEOUTS` to keep those from doubling.
 
 **Realtime (type 96) packet**:
 `[12B RTP header][ALAC ciphertext][16B Poly1305 tag][8B trailing nonce]` over
@@ -796,7 +862,8 @@ AAD = RTP header bytes 4..11 (timestamp + SSRC); the trailing 8 bytes are the
 low nonce bytes so the receiver reconstructs it. SSRC is 0 for PTP sessions
 (the stream is keyed by the PTP clock identity) and the `streamConnectionID`
 for NTP sessions. Buffered (type 103) PTP streams instead carry the
-`audioFormat` bit index in the SSRC's top byte (ALAC 48k/24-bit = `0x15000000`).
+`audioFormat` bit index in the SSRC's top byte (ALAC 48k/24-bit = `0x15000000`,
+AAC-LC 44.1k = `0x16000000`).
 
 **RAOP**: compressed ALAC by default; uncompressed when the device's `cn`
 field lacks ALAC or `--raw` is given. Optional RSA-AES payload encryption
@@ -1209,8 +1276,12 @@ path — TCP is the reliability layer — and playback is scheduled entirely by
 `SETRATEANCHORTIME`: "sample rtpTime renders at PTP time networkTime, at
 rate". Rate 1 plays, rate 0 pauses in place; `FLUSHBUFFERED`
 (`flushUntilSeq`/`flushUntilTS`) discards the receiver's buffer, so a warm
-seek is FLUSHBUFFERED + a fresh rate-1 anchor and needs none of the splice
-timeline's machinery (the splice path is bypassed on buffered sessions). A
+seek is a rate-0 anchor, FLUSHBUFFERED and a fresh rate-1 anchor and needs
+none of the splice timeline's machinery (the splice path is bypassed on
+buffered sessions). The rate-0 anchor comes first because a receiver flushed
+while it renders need not stop: a Sonos plays the old audio for about another
+second, misses the start of the new and, in a group, can play ahead of the
+others until it corrects itself seconds later. A
 commanded START maps 1:1 onto the anchor — the anchor's networkTime IS the
 commanded instant on the shared PTP timeline, which is also why a mixed
 group (buffered and realtime members) can share one start instant: both
@@ -1595,20 +1666,23 @@ goes to stderr precisely so the credentials line stays clean.
 **Route and capabilities.**
 
 ```
-[STATUS] route protocol=<raop|airplay2> flow=<legacy|native|raop-compat> timing=<ptp|ntp> buffered=0
-[STATUS] capabilities requested=0x<hex> realtime_formats=0x<hex> realtime_known=<0|1> buffered_formats=0x<hex> buffered_known=<0|1>
+[STATUS] route protocol=<raop|airplay2> flow=<legacy|native|raop-compat> timing=<ptp|ntp> buffered=<0|1>
+[STATUS] capabilities requested=0x<hex> realtime_formats=0x<hex> realtime_known=<0|1> buffered_formats=0x<hex> buffered_known=<0|1> aac_formats=0x<hex>
 ```
 
 `route` reports the resolved route (§2) before the first connect attempt, so it
 describes a session that then fails to connect just as well as one that
 succeeds, and its `timing=` is route intent rather than effective timing — a
 PTP session that falls back to the NTP responder still reports `timing=ptp`
-while `[STATUS] clock_ready` reports `mode=ntp`. `buffered=0` is a constant,
-kept so the line's shape does not change (§9). `capabilities` carries the
-selected `audioFormat` and the device's advertised format tables (§7); a
+while `[STATUS] clock_ready` reports `mode=ntp`. `buffered=1` means the route
+resolved to the buffered stream (§9). `capabilities` carries the session's
+`audioFormat` and the device's advertised format tables (§7); a
 `*_known=0` means the device published no such table, and `requested=0x0` on
 the RAOP-compat flow, which never reads `/info`. Both tables are evidence, not
-proof — hardware understates and overstates them (§11).
+proof — hardware understates and overstates them (§11). `aac_formats` is what
+`--codec aac` can send this receiver (§7), whether it was asked for or not; 0
+means it would get ALAC. When `requested` is an AAC-LC code the session runs on
+the buffered stream, whatever `route` said before the connect.
 
 **MediaRemote paths.** `[STATUS] mrp path=command status=<http>` is the
 `POST /command` status, edge-triggered: it prints only when the status changes
