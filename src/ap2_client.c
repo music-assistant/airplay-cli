@@ -6274,13 +6274,12 @@ bool ap2cl_set_progress(struct ap2cl_s *p, int elapsed_s, int duration_s)
     if (p->flow == FLOW_NATIVE_AP2 && p->sock_fd >= 0) {
         /* progress: <start>/<current>/<end>, all in the STREAM's RTP timestamp
          * units (the per-process timeline offset included, so the values match
-         * the timestamps the receiver sees on the audio packets). */
+         * the timestamps the receiver sees on the audio packets). An unknown
+         * length (0) leaves end at start, so the line claims none. */
         uint32_t now_w = (uint32_t)NTP2TS(raopcl_get_ntp(NULL), p->format.sample_rate)
                        + atomic_load(&p->rtp_offset);
         uint32_t start = now_w - (uint32_t)((uint64_t)elapsed_s * p->format.sample_rate);
-        uint32_t end = duration_s
-                       ? start + (uint32_t)((uint64_t)duration_s * p->format.sample_rate)
-                       : now_w;
+        uint32_t end = start + (uint32_t)((uint64_t)duration_s * p->format.sample_rate);
         char body[128];
         int blen = snprintf(body, sizeof(body), "progress: %u/%u/%u\r\n",
                             start, now_w, end);

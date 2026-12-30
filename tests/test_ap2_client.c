@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -3470,6 +3471,21 @@ static void test_ntp_sync_announces_start_line(void)
     puts("ap2_client NTP sync start line test passed");
 }
 
+typedef struct {
+    uint32_t start, now, end;
+} progress_range_t;
+
+static progress_range_t read_progress(const command_peer_request_t *req)
+{
+    progress_range_t range;
+    char body[COMMAND_PEER_BODY_MAX + 1];
+    memcpy(body, req->body, (size_t)req->body_len);
+    body[req->body_len] = '\0';
+    assert(sscanf(body, "progress: %" SCNu32 "/%" SCNu32 "/%" SCNu32,
+                  &range.start, &range.now, &range.end) == 3);
+    return range;
+}
+
 /* Metadata, artwork and progress pushed before the first START land on the
  * stream's RTP timeline, just before its first frame: a receiver that holds
  * metadata until playback reaches its rtptime (Bose) shows it at the start.
@@ -3542,14 +3558,8 @@ static void test_metadata_before_start_on_stream_timeline(void)
         int32_t ahead = (int32_t)(first_frame - peer->requests[i].rtptime);
         assert(ahead > 0 && ahead <= max_ahead);
     }
-    unsigned progress_start = 0, progress_now = 0, progress_end = 0;
-    char progress_body[COMMAND_PEER_BODY_MAX + 1];
-    memcpy(progress_body, peer->requests[2].body,
-           (size_t)peer->requests[2].body_len);
-    progress_body[peer->requests[2].body_len] = '\0';
-    assert(sscanf(progress_body, "progress: %u/%u/%u", &progress_start,
-                  &progress_now, &progress_end) == 3);
-    int32_t progress_ahead = (int32_t)(first_frame - (uint32_t)progress_now);
+    progress_range_t progress = read_progress(&peer->requests[2]);
+    int32_t progress_ahead = (int32_t)(first_frame - progress.now);
     assert(progress_ahead > 0 && progress_ahead <= max_ahead);
 
     assert(request_has(&peer->requests[3], "Next"));
@@ -3562,6 +3572,63 @@ static void test_metadata_before_start_on_stream_timeline(void)
     assert(ap2cl_destroy(client));
     free(peer);
     puts("ap2_client metadata before start timeline tests passed");
+}
+
+/* Check the progress lines of an item 600 s in without a known length, and of
+ * one 60 s into its 180 s, both at 44100 Hz. */
+static void check_progress_lengths(const command_peer_request_t *unknown,
+                                   const command_peer_request_t *known)
+{
+    progress_range_t range = read_progress(unknown);
+    assert(range.now - range.start == 600 * 44100);
+    assert(range.end == range.start);
+
+    range = read_progress(known);
+    assert(range.now - range.start == 60 * 44100);
+    assert(range.end - range.start == 180 * 44100);
+}
+
+/* The native flow's progress line claims no length when it is unknown (radio). */
+static void test_native_progress_length(void)
+{
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = sockets[1];
+    peer->expected_requests = 2;
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_command_peer, peer) == 0);
+
+    ap2_device_info_t device = {
+        .name = "progress test",
+        .address = "127.0.0.1",
+        .port = 7000,
+    };
+    ap2_audio_format_t format = {
+        .sample_rate = 44100,
+        .bit_depth = 16,
+        .channels = 2,
+    };
+    struct ap2cl_s *client = ap2cl_create(
+        &device, &format, NULL, NULL, NULL, NULL, 2000, 100);
+    assert(client);
+    ap2cl_force_native(client);
+    ap2cl_test_attach_rtsp_socket(client, sockets[0]);
+
+    assert(ap2cl_set_progress(client, 600, 0));
+    assert(ap2cl_set_progress(client, 60, 180));
+
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    check_progress_lengths(&peer->requests[0], &peer->requests[1]);
+
+    ap2cl_test_detach_rtsp_socket(client);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+    assert(ap2cl_destroy(client));
+    free(peer);
+    puts("ap2_client progress length test passed");
 }
 
 /* The native flow sends a dB volume as given, clamped to -144 (mute) .. 0,
@@ -3929,6 +3996,46 @@ static void test_raopcl_restart_after_flush_on_the_line(void)
     assert(close(ctrl) == 0);
     free(peer);
     puts("raopcl restart after flush on the line tests passed");
+}
+
+/* RAOP's progress line claims no length when it is unknown (radio)
+ * (patches/libraop-raop_client.patch). */
+static void test_raopcl_progress_length(void)
+{
+    uint16_t port = 0;
+    command_peer_t *peer = calloc(1, sizeof(*peer));
+    assert(peer);
+    peer->fd = listen_loopback(&port);
+    /* ANNOUNCE, SETUP, RECORD, two SET_PARAMETER, FLUSH, TEARDOWN */
+    peer->expected_requests = 7;
+    peer->setup_headers =
+        "Transport: RTP/AVP/UDP;unicast;mode=record;server_port=6000;"
+        "control_port=6001;timing_port=6002\r\nSession: 1\r\n";
+    pthread_t peer_thread;
+    assert(pthread_create(&peer_thread, NULL, run_accepting_command_peer,
+                          peer) == 0);
+
+    struct in_addr any = {.s_addr = htonl(INADDR_ANY)};
+    struct in_addr loopback = {.s_addr = htonl(INADDR_LOOPBACK)};
+    struct raopcl_s *raopcl = raopcl_create(
+        any, 0, 0, "0011223344556677", "1", RAOP_ALAC_RAW, 352, 88200,
+        RAOP_CLEAR, false, "", NULL, "0,1", "0,1,2", NULL, 44100, 16, 2, -144.0f);
+    assert(raopcl);
+    assert(raop_rtsp_claim());
+    assert(raopcl_connect(raopcl, loopback, port, false));
+    raopcl_feed(raopcl, 1);
+
+    assert(raopcl_set_progress_ms(raopcl, 600 * 1000, 0));
+    assert(raopcl_set_progress_ms(raopcl, 60 * 1000, 180 * 1000));
+
+    assert(raopcl_destroy(raopcl));
+    assert(pthread_join(peer_thread, NULL) == 0);
+    assert(peer->ok);
+    check_progress_lengths(&peer->requests[3], &peer->requests[4]);
+
+    assert(close(peer->fd) == 0);
+    free(peer);
+    puts("raopcl progress length test passed");
 }
 
 #define RAOP_PAIRING_SECRET \
@@ -5813,10 +5920,12 @@ int main(int argc, char **argv)
     test_mrp_controls_change();
     test_mrp_shuffle_repeat_change();
     test_metadata_before_start_on_stream_timeline();
+    test_native_progress_length();
     test_native_volume();
     test_raopcl_metadata_before_first_frame_on_stream_timeline();
     test_raopcl_long_metadata_text();
     test_raopcl_restart_after_flush_on_the_line();
+    test_raopcl_progress_length();
     test_raopcl_connect_failure_teardown();
     test_raopcl_user_agent();
     test_rtspcl_connect_refused();

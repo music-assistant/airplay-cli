@@ -23,8 +23,11 @@ would otherwise lose up to one latency of the new audio. A sync packet
 for the moved timeline goes out 50 ms before the first audio
 (philippe44/libraop#60).
 
+A progress line for an unknown length (radio) ends where it starts instead of
+at the current position, which receivers would show as the track's length.
+
 diff --git a/src/raop_client.c b/src/raop_client.c
-index 446fbee..c59babb 100644
+index 446fbee..4ffeb06 100644
 --- a/src/raop_client.c
 +++ b/src/raop_client.c
 @@ -30,6 +30,8 @@
@@ -126,9 +129,12 @@ index 446fbee..c59babb 100644
  
  	if (p->rtp_ports.ctrl.fd != -1) closesocket(p->rtp_ports.ctrl.fd);
  	if (p->rtp_ports.time.fd != -1) closesocket(p->rtp_ports.time.fd);
-@@ -795,7 +829,7 @@ bool raopcl_set_progress(struct raopcl_s *p, uint64_t elapsed, uint64_t duration
+@@ -793,9 +827,9 @@ bool raopcl_set_progress(struct raopcl_s *p, uint64_t elapsed, uint64_t duration
+ 
+ 	now = NTP2TS(raopcl_get_ntp(NULL), p->sample_rate);
  	p->started_ts = now - NTP2TS(elapsed, p->sample_rate);
- 	end = duration ? p->started_ts + NTP2TS(duration, p->sample_rate) : now;
+-	end = duration ? p->started_ts + NTP2TS(duration, p->sample_rate) : now;
++	end = p->started_ts + NTP2TS(duration, p->sample_rate);
  
 -	sprintf(a, "progress: %u/%u/%u\r\n", (uint32_t) p->started_ts, (uint32_t) now, (uint32_t) end);
 +	sprintf(a, "progress: %u/%u/%u\r\n", (uint32_t) (p->started_ts + p->ts_offset), (uint32_t) (now + p->ts_offset), (uint32_t) (end + p->ts_offset));
